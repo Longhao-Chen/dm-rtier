@@ -1,0 +1,78 @@
+# tests/change-map.txt -- changed source file -> suites to run.
+#
+# Read by "./run-tests.sh --changed". Each line is
+#     <path-glob> <suite-prefix>...
+# matched (shell case globbing) against every path reported by
+#     git diff --name-only HEAD   +   git ls-files --others --exclude-standard
+# The union of the matched suites is run together with the fast tier.
+#
+# Keep the mapping one hop deep: a file belongs to the suites that assert
+# the invariant it implements, not to every suite that happens to exercise
+# it. When a new suite is added, add the file it guards here.
+
+# --- kernel: block mapping / lifecycle -------------------------------------
+kernel/dm-rtier-target.c            t45 t03 t27 t28 t29 t06
+kernel/dm-rtier-zone.c              t19 t20 t33 t42
+kernel/dm-rtier-load.c              t05 t08 t19 t42
+kernel/dm-rtier-metadata.c          t05 t19 t41
+kernel/dm-rtier-mblock.c            t05 t23
+kernel/dm-rtier-bitmap.c            t05 t19 t22
+kernel/dm-rtier-flush.c             t14 t15 t18 t26 t41 t44
+kernel/dm-rtier-ckpt.c              t12 t14 t18 t41
+
+# --- kernel: discard / reclaim ---------------------------------------------
+kernel/dm-rtier-discard.c           t07 t22
+kernel/dm-rtier-reclaim.c           t45 t07 t24 t25 t30 t42 t44
+
+# --- kernel: tiering promotion / shadow ------------------------------------
+kernel/dm-rtier-promote.c           t45 t25 t31 t36 t37
+shared/dm-rtier-tier-*.h            t25 t31 t36
+shared/dm-rtier-migrate-dir.h       t25 t32
+shared/dm-rtier-tier-shadow.h       t26 t33
+shared/dm-rtier-meta-gen.h          unit t05 t19 t41
+shared/dm-rtier-trace.h             unit t45 t10
+kernel/dm-rtier-*.h                 unit t05 t19
+kernel/dm-rtier-trace*.h            t45 unit
+kernel/dm-rtier-trace*.c            t45 unit
+kernel/dm-rtier.h                   unit t05 t19 t42
+
+# --- kernel: QoS / hot path ------------------------------------------------
+shared/dm-rtier-qos.h               t34
+shared/dm-rtier-pathb.h             t27 t28 t29
+shared/dm-rtier-lru-throttle.h      t27
+shared/dm-rtier-discard-cap.h       unit t22
+shared/dm-rtier-reclaim-hwm.h       unit t24
+
+# --- userspace tool --------------------------------------------------------
+tools/src/dmr.h                     unit t02 t05 t19
+tools/src/dmr_format.c              t02
+tools/src/dmr_check.c               t05 t21
+tools/src/dmr_repair.c              t05 t21
+tools/src/dmr_recover.c             t11 t12 t16 t17 t42
+tools/src/dmr_dump.c                t23 t42
+tools/src/dmr_dumpfmt.c             unit t23
+tools/src/dmr_status.c              t23 t32 t35 t36 t37 t38
+tools/src/dmr_devmapper.c           t03 t35
+tools/src/dmradm.c                  t02 t39
+tools/src/dmr_lib.c                 t02 t05 t19 t42
+tools/src/dmr_dev.c                 t05 t19 t20 t42
+tools/src/dmr_internal.h            unit t02 t05 t09
+tools/src/dmrt_trace.c              t45 t10
+tools/completion/*                  t40
+tools/*                             t09
+
+# --- build / packaging -----------------------------------------------------
+Makefile                            t09
+kernel/Makefile                     t09
+dkms.conf                           t09
+scripts/*                           t09
+install.sh                          t09
+
+# --- test infrastructure ---------------------------------------------------
+# A changed integration suite maps to itself in run-tests.sh (the tNN
+# prefix of the file name), so it needs no line here.
+tests/run-tests.sh                  t43
+tests/change-map.txt                t43
+tests/tiers.conf                    t43
+tests/lib/*                         t43
+tests/unit/*                        unit

@@ -1,0 +1,283 @@
+.\"  SPDX-License-Identifier: GPL-3.0-or-later
+.\"
+.\"  Copyright (C) 2016, Western Digital.
+.\"  (C) Copyright 2019 Tj <ubuntu@iam.tj>
+.\"  Copyright (C) 2020, Western Digital Corporation or its affiliates.
+.\"  Copyright (C) 2026 Longhao Chen <Longhao.Chen@outlook.com>
+.\"  Written by Longhao Chen <Longhao.Chen@outlook.com>
+.\"
+.TH dmradm 8 "Aug 24 2026"
+.SH 名称 (NAME)
+dmradm \- 管理供 dm-rtier device-mapper 目标（target）使用的块设备格式
+
+.SH 用法概要 (SYNOPSIS)
+.B dmradm
+.B help | \-h | \-\-help
+.sp
+.B dmradm
+.B version | \-v | \-\-version
+.sp
+.B dmradm
+.I operation
+.I regular\-block\-device
+.I zoned\-block\-device
+[
+.B options
+]
+
+.SH 描述 (DESCRIPTION)
+
+\fBdmradm\fR 用于对配合 dm-rtier device mapper 使用的块设备进行格式化（format）、
+检查（check）与修复（repair）。目标由两个设备组成：一个常规块设备
+（\fIregular\-block\-device\fR，SSD，存放元数据与缓存）后跟一个 host-managed
+zoned 块设备（\fIzoned\-block\-device\fR，SMR）。\fBstart\fR/\fBstop\fR/
+\fBstatus\fR 可只给其中一个设备（自动按超级块里的目标 UUID 找到另一个）；
+\fBdump\-ckpt\fR 只取 zoned 设备。
+
+\fIoperation\fR 指定要对设备执行的动作。操作名默认用裸词（\fBformat\fR /
+\fBstart\fR / \fBstop\fR / \fBstatus\fR / \fBcheck\fR / \fBrepair\fR /
+\fBrelabel\fR / \fBdump\fR / \fBdump\-ckpt\fR / \fBrecover\-from\-smr\fR /
+\fBhelp\fR / \fBversion\fR）；\fB\-\-\fR 前缀拼写（如 \fB\-\-format\fR）作为
+兼容别名同样接受，两者完全等价。下文一律用默认裸词拼写。
+
+\fBdmradm\fR 成功时返回 0，失败时返回 1。
+
+.SH 操作 (OPERATIONS)
+
+dmradm 定义了以下操作。
+
+.TP
+.B help | \-h | \-\-help
+打印 dmradm 的简短用法说明。
+
+.TP
+.B version | \-v | \-\-version
+打印当前版本号并退出 dmradm。
+
+.TP
+.B format
+向「常规设备 + zoned 设备」写入 dm-rtier 元数据，清除设备上存储的全部数据。
+
+.TP
+.B check
+检查设备的元数据一致性，不执行任何修复动作。此操作不会纠正元数据损坏。要修复
+错误的元数据，必须使用 \fBrepair\fR 操作。
+
+.TP
+.B repair
+检查设备元数据的一致性，并尝试修复检测到的任何错误。
+
+.TP
+.B relabel
+更改已格式化的 dm-rtier 设备的标签（label，即 DM 设备名）。
+
+.TP
+.B start
+从块设备加载元数据信息并激活 dm-rtier 设备。只给一个设备时，自动按超级块里的
+目标 UUID 寻找另一个设备（多个候选时报错并列出）。
+
+.TP
+.B stop
+停用与块设备关联的 dm-rtier 设备（只给任一设备即可，经 holder 反查 DM 设备）。
+
+.TP
+.B dump
+以只读、宽松（lenient）的方式打印一对「常规设备 + zoned 设备」的完整磁盘元数据：
+几何信息（geometry）、两个超级块（super block）以及第三个（tertiary）超级块、
+恢复检查点（checkpoint）槽位、chunk 映射表、每个 zone 一行的表、派生统计信息，
+以及设备/模块环境。损坏的元数据会标注为 INVALID，但报告仍然生成（退出码为 0）；
+只有完全不含 dm-rtier 元数据的设备对才会失败。dump 从不写入任何内容：两组元数据
+之间的差异只会被报告，绝不会被修复。运行中 target 的底层设备也可以只读地 dump
+（会打印撕裂读（torn-read）警告）。
+
+.TP
+.B status
+打印持有这些设备的运行中 device-mapper 目标的状态（只给任一设备即可）。默认按容量、
+分层、持久化、累计 I/O 与诊断分组，保留所有可用的状态和计数。25 个模块参数的
+\fBPARAMETERS\fR 分组默认不打印，加 \fB\-\-verbose\fR 追加。\fB\-\-legacy\fR
+恢复旧版文本布局；脚本推荐使用 \fB\-\-json\fR，其字段及单位不随文本布局改变，
+\fBmodule_params\fR 始终输出。
+
+每次 \fBstatus\fR 还会做模块身份自证（只写 stderr、不影响退出码、JSON 的
+stdout 不被污染）：比较运行中模块镜像的 srcversion
+（\fI/sys/module/dm_rtier/srcversion\fR）与当前 \fBmodprobe\fR 会加载的已安装
+模块的 srcversion（\fBmodinfo \-F srcversion dm_rtier\fR），不一致时警告并提示
+\fBmodprobe \-r dm_rtier && modprobe dm_rtier\fR——DKMS 安装只替换磁盘上的
+\&.ko 文件，不替换已加载的模块镜像，重编后忘记重载会静默运行旧内核代码。任一侧
+不可读（sysfs 属性缺失、modinfo 不存在、模块未安装）时静默跳过。
+
+.TP
+.B dump-ckpt
+以只读方式打印存储在容量层设备上的恢复检查点摘要（单设备参数；该设备为 zoned
+或普通块设备均可——SSD 丢失时正是靠它读出容量层上的那份检查点）。
+
+.TP
+.B recover-from-smr
+从存储在容量层设备上的恢复检查点重建替换用的常规（缓存）设备的元数据。仅在具备校验
+（checksumming）功能的上层（例如 ZFS）之下才是安全的。请先使用
+\fB\-\-dry-run\fR 预览该动作。
+
+.SH 补全 (COMPLETION)
+
+\fBmake install\fR（或 \fBinstall.sh tools\fR）会把 bash 补全脚本安装到
+bash-completion 的 completionsdir（\fBpkg-config \-\-variable=completionsdir
+bash-completion\fR 自动检测；没有 bash-completion 时退回
+\fI/etc/bash_completion.d\fR，可用 \fB\-\-without\-bash\-completion\-dir\fR
+关闭）。重新登录 shell 后，按 Tab 会补全操作（裸词默认、\fB\-\-\fR 前缀兼容
+别名）、各操作的选项与设备路径参数；\fBstart \-\-param=\fR 补全 19 个
+per\-target 参数键。
+
+.SH 通用选项 (COMMON OPTIONS)
+
+以下选项可与所有操作一起使用。
+
+.TP
+.B \-\-verbose
+详细输出所执行的动作。
+
+.TP
+.B \-\-vverbose
+非常详细地输出所执行的动作。
+
+.SH START 操作选项 (START OPERATION OPTIONS)
+
+指定 \fBstart\fR 操作时，可使用以下选项。
+
+.TP
+.B \-\-param=\fIkey\fR=\fIvalue\fR
+为本次启动的 target 设置一个 per-target 参数覆盖（可重复）。例如
+\fB\-\-param=reclaim_cache_free_hwm=0\fR。覆盖在 ctr 时生效；\fBdmsetup reload\fR
+（重新运行 ctr）或重启后回到模块参数默认值。19 个行为/调优参数可覆盖，9 个 debug
+钩子（\fBtier_debug_copy_slice\fR / \fBtier_debug_bdev_dying\fR /
+\fBtier_debug_reclaim_invalidate_fail\fR / \fBtier_debug_zone_readonly\fR /
+\fBtier_debug_flush_primary_fail\fR / \fBtier_debug_trace_drop_last\fR /
+\fBtier_debug_trace_key_delay_ms\fR / \fBmigrate_debug_cooldown_secs\fR /
+\fBmigrate_debug_ghost_cooldown_secs\fR）
+不提供本选项。
+
+.SH FORMAT 操作选项 (FORMAT OPERATION OPTIONS)
+
+指定 \fBformat\fR 操作时，可使用以下选项。
+
+.TP
+.B \-\-force
+强制覆盖已有内容。
+
+.TP
+.B \-\-label=\fIstr\fR
+定义 device-mapper 设备的标签。若未指定，标签默认为 \fIdmr\-serial\fR，其中
+\fIserial\fR 是存储元数据的块设备（常规设备）的序列号（serial number）。如果
+元数据块设备的序列号不可用，则标签默认为 \fIdmr\-bdevname\fR，其中
+\fIbdevname\fR 是元数据块设备的名称。
+
+.TP
+.B \-\-seq=\fInum\fR
+指定保留用于回收（reclaim）的顺序区（sequential zone）数量。最小为 1，默认 16。
+
+.TP
+.B \-\-reserve=\fIpct\fR
+从暴露容量中扣留的常规设备百分比，以便较小的替换设备仍可被恢复到。取值为 0-50
+（负值被拒绝），默认 3。
+.TP
+.B \-\-zone-size=\fIMiB\fR
+容量层为普通块设备（HDD，无分区抽象）时的 zone 大小，必须是 2 的幂，默认 64 MiB。
+这类设备没有硬件 zone 几何，该值在格式化时写入元数据（超级块的 zone_nr_blocks 字段），
+之后的 check/start/dump/status 全部自动读回，无需再次给出。format 本身不读取盘上
+超级块不可读时才需要显式指定。
+
+.SH RELABEL 操作选项 (RELABEL OPERATION OPTIONS)
+
+指定 \fBrelabel\fR 操作时，可使用以下选项。
+
+.TP
+.B \-\-label=\fIstr\fR
+定义 device-mapper 设备的新标签。若未指定，新标签默认为 \fIdmr\-serial\fR，其中
+\fIserial\fR 是存储元数据的块设备（常规设备）的序列号。如果元数据块设备的序列号
+不可用，则标签默认为 \fIdmr\-bdevname\fR，其中 \fIbdevname\fR 是元数据块设备的
+名称。
+
+.SH DUMP 操作选项 (DUMP OPERATION OPTIONS)
+
+指定 \fBdump\fR 操作时，可使用以下选项。
+
+.TP
+.B \-\-dump-map
+打印完整的 chunk 映射表以及 zone 到 chunk 的反向表（默认：只打印摘要）。
+
+.TP
+.B \-\-dump-zones
+打印完整的 zone 表（默认：仅打印非空闲 zone 及摘要）。
+
+.TP
+.B \-\-dump-bitmap=\fIid\fR
+逐块打印单个 zone 的有效性位图（bitmap），并附上有效区段（valid run）列表与计数。
+块级别的细节只在人类可读输出中打印，不会出现在 JSON 中。
+
+.TP
+.B \-\-json
+以 JSON（机器可读）格式打印 dump。所有节都使用与人类可读输出相同的字段名。
+
+.SH STATUS 操作选项 (STATUS OPERATION OPTIONS)
+
+指定 \fBstatus\fR 操作时，可使用以下选项。
+
+.TP
+.B \-\-verbose
+追加 \fBPARAMETERS\fR 分组（25 个模块参数的 per-target 生效值与全局调试钩子）；
+默认报告不含该分组。\fB\-\-json\fR 的 \fBmodule_params\fR 不受此选项影响。
+
+.TP
+.B \-\-legacy
+使用旧版人类可读文本布局，供依赖旧文本的脚本过渡。
+
+.TP
+.B \-H | \-\-heat
+从 debugfs 追加完整的逐 chunk 热度表。数据不可读时警告，不影响正常状态报告。
+
+.TP
+.B \-w
+同时报告底层设备的实时写指针（wp）。尽力而为：读取会与并发写入产生竞争，因此不应
+从单次快照得出结论。
+
+.TP
+.B \-\-json
+以 JSON（机器可读）格式打印 status；字段名和单位保持兼容。\fB\-w\fR 在 JSON
+模式下被忽略（会在 stderr 提示），\fB\-H\fR 可在 JSON 中追加逐 chunk 热度。
+
+.SH RECOVERY 操作选项 (RECOVERY OPERATION OPTIONS)
+
+指定 \fBrecover-from-smr\fR 操作时，可使用以下选项。
+
+.TP
+.B \-\-dry-run
+报告将要执行的操作，但不写入任何内容。请务必先运行此选项：一旦启动恢复后的 target，
+zoned 设备上未被引用的 zone 可能会被重用，其原始内容将永久丢失。
+
+.TP
+.B \-\-force
+确认覆盖替换用的设备。
+
+.TP
+.B \-\-allow-missing-tertiary
+即使 zoned 设备的第三个（tertiary）超级块已损坏也继续执行（此时无法交叉校验 target
+的身份；确保设备路径正确）。
+
+.TP
+.B \-\-backup-tertiary=\fIfile\fR
+在重建之前，将原始的第三个（tertiary）超级块保存到 \fIfile\fR。
+
+.SH 作者 (AUTHORS)
+本版本的 \fBdmradm\fR 由 Damien Le Moal <damien.lemoal@wdc.com> 与 Albert H.
+Chen <albert.chen@wdc.com> 编写，Hannes Reinecke <hare@suse.de> 亦有贡献。
+由 Longhao Chen <Longhao.Chen@outlook.com> 修改。
+
+.SH 版权 (COPYRIGHT)
+GNU General Public Licence version 3 or later
+.PP
+(c) 2016-2020 Western Digital Corporation and its affiliates
+.PP
+本手册由 Damien Le Moal <damien.lemoal@wdc.com> 与 Tj <ubuntu@iam.tj> 为
+Debian 和 Ubuntu 编写。
+
+.SH 参见 (SEE ALSO)
+.BR dmsetup (8)

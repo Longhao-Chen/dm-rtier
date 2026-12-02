@@ -1,0 +1,47 @@
+# Kernel module build output
+*.o
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+.*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+.module-common.o
+
+# Autotools (tools/)
+tools/aclocal.m4
+tools/autom4te.cache/
+tools/build-aux/
+tools/config.log
+tools/config.status
+tools/configure
+tools/configure~
+tools/libtool
+tools/Makefile
+tools/Makefile.in
+tools/man/Makefile
+tools/man/Makefile.in
+tools/src/Makefile
+tools/src/Makefile.in
+tools/src/config.h
+tools/src/config.h.in
+tools/src/config.h.in~
+tools/src/stamp-h1
+tools/src/.deps/
+tools/src/.libs/
+tools/src/dmradm
+tools/src/dmrt-trace
+tools/src/*dmrt_trace*.o
+
+# Tests
+tests/unit/test_units
+tests/unit/gen/
+
+# Test suite build residue
+tests/.suite-times
+tests/unit/*.d
+tests/local-wp-0-verify.state
+tests/*.state

@@ -1,0 +1,32 @@
+#!/usr/bin/env bpftrace
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ * Copyright (C) 2026 Longhao Chen <Longhao.Chen@outlook.com>
+ *
+ * d1 round-trip decomposition: with iodepth 1, the time between the
+ * completion of one bio and the map() of the next is the scheduling
+ * hop the D1 fast path eliminates; the inline handling time is
+ * visible in the bio-path status segment (inline_us / fast).
+ *
+ * Usage: bpftrace d1hop.bt  (run during a d1 randread workload)
+ */
+kprobe:rtier_map
+{
+	@map_ts = nsecs;
+	if (@prev_end) {
+		@inter = hist((@map_ts - @prev_end) / 1000);
+	}
+}
+
+kretprobe:rtier_bio_endio
+{
+	@prev_end = nsecs;
+	@endio_ts[tid] = nsecs;
+}
+
+interval:s:10
+{
+	printf("\n--- bio endio -> next map us ---\n");
+	print(@inter);
+	clear(@inter);
+}

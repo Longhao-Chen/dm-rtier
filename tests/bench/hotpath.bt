@@ -1,0 +1,49 @@
+#!/usr/bin/env bpftrace
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ * Copyright (C) 2026 Longhao Chen <Longhao.Chen@outlook.com>
+ *
+ * Hot-path timing: the queue -> worker scheduling hop of the rtier
+ * chunk workqueue (the D1 fast path removes this hop for inline
+ * reads). Measures the time between the BIO arriving in
+ * rtier_queue_chunk_work and the worker starting rtier_handle_bio.
+ *
+ * Usage: bpftrace -e "$(cat hotpath.bt)"  # or bpftrace hotpath.bt
+ * Run a d1 (iodepth 1) randread workload against the target in
+ * parallel and let this print the hop histogram.
+ *
+ * Requires kfunc/kprobe access to the loaded dm_rtier module.
+ */
+kprobe:rtier_queue_chunk_work
+{
+	@start[tid] = nsecs;
+}
+
+kretprobe:rtier_queue_chunk_work
+/@start[tid]/
+{
+	@map_lat = hist((nsecs - @start[tid]) / 1000);
+	delete(@start[tid]);
+}
+
+kprobe:rtier_chunk_work
+{
+	@hop_start = nsecs;
+}
+
+kprobe:rtier_handle_bio
+/@hop_start/
+{
+	@hop = hist((nsecs - @hop_start) / 1000);
+	@hop_start = 0;
+}
+
+interval:s:10
+{
+	printf("\n--- rtier_map (queue) latency us ---\n");
+	print(@map_lat);
+	printf("\n--- queue -> worker hop us ---\n");
+	print(@hop);
+	clear(@map_lat);
+	clear(@hop);
+}

@@ -1,0 +1,81 @@
+#!/usr/bin/env bpftrace
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ * Copyright (C) 2026 Longhao Chen <Longhao.Chen@outlook.com>
+ *
+ * Read-path per-bio CPU attribution: stats() of the inline fast-path
+ * components (the CPU rtier adds on top of the bare device read).
+ * Run in parallel with a warm randread workload (d64 or nj8).
+ *
+ * rtier_map is the whole map entry; the components below are nested
+ * within it, so their means sum to <= rtier_map's mean.
+ */
+kprobe:rtier_map { @m[tid] = nsecs; }
+kretprobe:rtier_map /@m[tid]/ {
+	@map = stats(nsecs - @m[tid]);
+	delete(@m[tid]);
+}
+
+kprobe:rtier_get_chunk_mapping { @g[tid] = nsecs; }
+kretprobe:rtier_get_chunk_mapping /@g[tid]/ {
+	@chunk_map = stats(nsecs - @g[tid]);
+	delete(@g[tid]);
+}
+
+kprobe:rtier_bitmap_pins_acquire { @p[tid] = nsecs; }
+kretprobe:rtier_bitmap_pins_acquire /@p[tid]/ {
+	@pins = stats(nsecs - @p[tid]);
+	delete(@p[tid]);
+}
+
+kprobe:rtier_get_mblock_fast { @f[tid] = nsecs; }
+kretprobe:rtier_get_mblock_fast /@f[tid]/ {
+	@mblk_fast = stats(nsecs - @f[tid]);
+	delete(@f[tid]);
+}
+
+kprobe:rtier_block_valid { @b[tid] = nsecs; }
+kretprobe:rtier_block_valid /@b[tid]/ {
+	@block_valid = stats(nsecs - @b[tid]);
+	delete(@b[tid]);
+}
+
+kprobe:rtier_handle_read { @r[tid] = nsecs; }
+kretprobe:rtier_handle_read /@r[tid]/ {
+	@handle_read = stats(nsecs - @r[tid]);
+	delete(@r[tid]);
+}
+
+kprobe:rtier_handle_write { @w[tid] = nsecs; }
+kretprobe:rtier_handle_write /@w[tid]/ {
+	@handle_write = stats(nsecs - @w[tid]);
+	delete(@w[tid]);
+}
+
+kprobe:rtier_dirty_mblock { @d[tid] = nsecs; }
+kretprobe:rtier_dirty_mblock /@d[tid]/ {
+	@dirty_mblock = stats(nsecs - @d[tid]);
+	delete(@d[tid]);
+}
+
+kprobe:rtier_put_chunk_mapping { @u[tid] = nsecs; }
+kretprobe:rtier_put_chunk_mapping /@u[tid]/ {
+	@put_map = stats(nsecs - @u[tid]);
+	delete(@u[tid]);
+}
+
+interval:s:12 {
+	printf("\n--- rtier per-bio CPU (ns; avg = mean) ---\n");
+	print(@map);
+	print(@chunk_map);
+	print(@pins);
+	print(@mblk_fast);
+	print(@block_valid);
+	print(@handle_read);
+	print(@handle_write);
+	print(@dirty_mblock);
+	print(@put_map);
+	clear(@m); clear(@g); clear(@p); clear(@f); clear(@b); clear(@r); clear(@w);
+	clear(@d); clear(@u);
+	exit();
+}

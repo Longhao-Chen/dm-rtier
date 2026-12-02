@@ -1,0 +1,46 @@
+#!/usr/bin/env bpftrace
+/*
+ * SPDX-License-Identifier: GPL-2.0
+ * Copyright (C) 2026 Longhao Chen <Longhao.Chen@outlook.com>
+ *
+ * Lock contention attribution for the bio hot path: hold times of
+ * the three hot locks (the chunk workqueue pool lock shows up as
+ * __pv_queued_spin_lock_slowpath in perf; here we measure map_lock
+ * and mblk_lock directly).
+ *
+ * Usage: bpftrace locks.bt   (run during a d16+ randread workload)
+ */
+kprobe:mutex_lock /str(args->lock->owner == 0) == 0/ { }
+kprobe:rtier_lock_map
+{
+	@map_start[tid] = nsecs;
+}
+
+kretprobe:rtier_unlock_map
+/@map_start[tid]/
+{
+	@map_lock = hist((nsecs - @map_start[tid]) / 1000);
+	delete(@map_start[tid]);
+}
+
+kprobe:rtier_bitmap_pins_acquire
+{
+	@pins_start[tid] = nsecs;
+}
+
+kretprobe:rtier_bitmap_pins_acquire
+/@pins_start[tid]/
+{
+	@pins = hist((nsecs - @pins_start[tid]) / 1000);
+	delete(@pins_start[tid]);
+}
+
+interval:s:10
+{
+	printf("\n--- map_lock hold us ---\n");
+	print(@map_lock);
+	printf("\n--- preflight pins us ---\n");
+	print(@pins);
+	clear(@map_lock);
+	clear(@pins);
+}

@@ -1,0 +1,100 @@
+.TH DMRT-TRACE 8 "November 2026" "dm-rtier-tools" "System Administration"
+.SH NAME
+dmrt-trace \- collect and decode dm-rtier tracepoints
+.SH SYNOPSIS
+.B dmrt-trace collect
+.RI [ --target " NAME" | --instance-id " ID" ]
+.B --out
+.I DIR
+.RB [ --mode
+.IR access | sample:N ]
+.RB [ --duration
+.IR SEC ]
+.RB [ --rings
+.IR PAGES ]
+.br
+.B dmrt-trace decode
+.I FILE
+.SH DESCRIPTION
+.B dmrt-trace
+collects the
+.BR dm_rtier
+raw tracepoints (dispatch, promote and reclaim) into a normalized
+little-endian event file, and decodes that file as CSV.
+.PP
+The decoded CSV renders the enum fields as symbolic names
+.RB ( dispatch ", " promote ", " reclaim ,
+.BR WRITE ", " MAP_PUBLISHED ", " RECLAIM ,
+and so on); unknown values print
+.BR UNKNOWN .
+The promote/reclaim
+.I status
+is a negative errno, rendered as
+.B \-EIO
+and similar names where known.
+.PP
+Collection uses an exclusive per-instance session.  The debugfs control file
+.I trace
+must be writable; the collector prepares and activates a session, opens one
+perf event per online CPU, filters on instance and session generation, and
+stops the session before draining the rings.
+.PP
+The default mode is
+.BR sample:16 .
+.B agg
+is not accepted in P0.
+.SH OPTIONS
+.TP
+.BR \-\-target " NAME"
+Select the active instance by its unique debugfs label.  If more than one
+active instance has that label, collection is refused as ambiguous; use
+.BR \-\-instance-id
+instead.  The kernel debugfs
+.I dev
+currently records the backing cache device, not the DM major:minor.
+.TP
+.BR \-\-instance-id " ID"
+Select the active instance by numeric id; this is the reliable selector.
+The id is the directory name under
+.IR /sys/kernel/debug/dm-rtier/instances/ ;
+list instances with:
+.nf
+for d in /sys/kernel/debug/dm-rtier/instances/*; do
+    echo "$(basename "$d") $(cat "$d/label") $(cat "$d/active")"
+done
+.fi
+.TP
+.BR \-\-out " DIR"
+Output directory (required for collect).  It must be new or empty and is
+locked with an exclusive lock; an existing
+.I events.bin
+or
+.I meta.json
+is never overwritten and concurrent collectors cannot share it.
+.TP
+.BR \-\-mode " access|sample:N"
+Event sampling mode.
+.TP
+.BR \-\-duration " SEC"
+Collection duration in seconds.
+.TP
+.BR \-\-rings " PAGES"
+Per-CPU perf ring size; must be a power of two.
+.TP
+.BR \-\-allow-version-mismatch
+Accept a source version mismatch and record it in meta.json.  This does not
+relax the file schema, body size or record length checks.
+.SH FILES
+.TP
+.I DIR/events.bin
+Normalized event file.
+.TP
+.I DIR/meta.json
+Run metadata, final_seq, record/lost counts, final_verified, early_stop,
+raw-format format_hash, module srcversion and allow_version_mismatch.
+.SH EXIT STATUS
+Zero on success; non-zero on missing debugfs/perf permissions, invalid
+arguments, a bad session, an existing/in-use output directory, or a
+truncated/invalid archive.
+.SH SEE ALSO
+.BR dmradm (8)

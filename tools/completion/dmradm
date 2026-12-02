@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# dmradm(8) bash completion.
+# Copyright (C) 2026 Longhao Chen <Longhao.Chen@outlook.com>
+#
+# Completes:
+#   1. the operation - bare word by default (format / start / stop /
+#      status / ...), the "--" prefix spelling (--format / --start / ...)
+#      when the word starts with "-" (compatibility alias);
+#   2. per-operation options;
+#   3. the block-device arguments (/dev/... and /dev/mapper/...).
+#
+# Install to /usr/share/bash-completion/completions/dmradm (Debian) or
+# /etc/bash_completion.d/dmradm (older setups) and restart your shell,
+# or source this file directly.
+#
+# 与 dmradm.c 的操作/选项表保持同步；--param= 的键清单与 dmr_status.c 的
+# per-target 参数表（19 个）保持一致。
+
+# Operations: bare-word default spelling.
+_dmradm_ops="format check repair relabel start stop dump dump-ckpt status recover-from-smr"
+
+# Options valid with every operation.
+_dmradm_opt_common="--verbose --vverbose"
+
+# Option sets per operation (bare-word op names).
+_dmradm_opt_format="--force --label= --seq= --reserve="
+_dmradm_opt_relabel="--label="
+_dmradm_opt_start="--param="
+_dmradm_opt_dump="--dump-map --dump-zones --dump-bitmap= --json"
+_dmradm_opt_status="-w --json --legacy -H --heat"
+_dmradm_opt_recover="--dry-run --force --allow-missing-tertiary --backup-tertiary="
+
+# Per-target parameter keys accepted by "start --param=<key>=<value>"
+# (message/ctr channel). Mirror of the kernel per-target parameter table.
+_dmradm_params="ckpt_disable ckpt_interval_ms discard_batch_count \
+reclaim_cache_free_hwm tier_enable tier_promote_ghost tier_promote_heat \
+tier_heat_age_period migrate_batch migrate_emergency_free_hwm \
+tier_promote_free_hwm tier_promote_heat_min tier_shadow tier_shadow_pressure \
+lru_throttle_hz reclaim_heartbeat flush_period copy_throttle swap_heat_margin"
+
+# Maximum number of device arguments per operation (start/stop/status
+# accept one or two; the tool resolves the partner from a single device).
+_dmradm_dev_count() {
+	case "$1" in
+	format|check|repair|relabel|dump|recover-from-smr) echo 2 ;;
+	start|stop|status)                 echo 2 ;;
+	dump-ckpt)                         echo 1 ;;
+	*)                                 echo 0 ;;
+	esac
+}
+
+# Complete a device path argument: /dev/<name> block devices and
+# /dev/mapper/<name> links, or plain file completion once the word
+# already contains a path separator.
+_dmradm_complete_devices() {
+	local cur="$1" d
+	local -a cand
+
+	if [[ "$cur" == */* ]]; then
+		COMPREPLY=( $(compgen -f -- "$cur") )
+		return
+	fi
+
+	for d in /sys/class/block/*; do
+		[ -e "$d" ] || continue
+		cand+=("/dev/${d##*/}")
+	done
+	for d in /dev/mapper/*; do
+		[ -e "$d" ] || continue
+		cand+=("$d")
+	done
+
+	COMPREPLY=()
+	for d in "${cand[@]}"; do
+		[[ "$d" == "$cur"* ]] && COMPREPLY+=("$d")
+	done
+}
+
+_dmradm() {
+	local cur op i opts dcount
+	local -a posal
+
+	COMPREPLY=()
+	cur="${COMP_WORDS[COMP_CWORD]}"
+
+	# Word 1: the operation.
+	if [ "$COMP_CWORD" -eq 1 ]; then
+		case "$cur" in
+		--*)
+			COMPREPLY=( $(compgen -W \
+				"--format --check --repair --relabel --start --stop \
+				 --dump --dump-ckpt --status --recover-from-smr \
+				 --help --version" -- "$cur") )
+			;;
+		-*)
+			COMPREPLY=( $(compgen -W "-h -v" -- "$cur") )
+			;;
+		*)
+			COMPREPLY=( $(compgen -W "$_dmradm_ops help version" -- "$cur") )
+			;;
+		esac
+		return 0
+	fi
+
+	# Operation in effect: word 1 with a leading "--" stripped.
+	op="${COMP_WORDS[1]#--}"
+
+	# Option value completions before the generic option/device split.
+	# Each option is valid only under its own operation, so gate the
+	# value completion on the operation in effect: --param= is a start
+	# option, --backup-tertiary= belongs to recover-from-smr. Other
+	# operations fall through to the plain option list (which simply
+	# does not contain the option) or to device completion.
+	case "$cur" in
+	--param=*)
+		if [ "$op" = "start" ]; then
+			COMPREPLY=( $(compgen -W "$_dmradm_params" -- "${cur#--param=}") )
+			return 0
+		fi
+		;;
+	--backup-tertiary=*)
+		if [ "$op" = "recover-from-smr" ]; then
+			COMPREPLY=( $(compgen -f -- "${cur#--backup-tertiary=}") )
+			return 0
+		fi
+		;;
+	esac
+
+	# Any word starting with "-": options for the operation in effect.
+	if [[ "$cur" == -* ]]; then
+		opts="$_dmradm_opt_common"
+		case "$op" in
+		format)          opts="$opts $_dmradm_opt_format" ;;
+		relabel)         opts="$opts $_dmradm_opt_relabel" ;;
+		start)           opts="$opts $_dmradm_opt_start" ;;
+		dump)            opts="$opts $_dmradm_opt_dump" ;;
+		status)          opts="$opts $_dmradm_opt_status" ;;
+		recover-from-smr) opts="$opts $_dmradm_opt_recover" ;;
+		esac
+		COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+		return 0
+	fi
+
+	# Positional arguments so far (device slots; the operation itself is
+	# word 1 and not counted).
+	posal=()
+	for ((i = 2; i < COMP_CWORD; i++)); do
+		[[ "${COMP_WORDS[i]}" == -* ]] || posal+=("${COMP_WORDS[i]}")
+	done
+
+	dcount=$(_dmradm_dev_count "$op")
+	if [ "${#posal[@]}" -lt "$dcount" ]; then
+		_dmradm_complete_devices "$cur"
+	fi
+	return 0
+}
+
+complete -F _dmradm dmradm
