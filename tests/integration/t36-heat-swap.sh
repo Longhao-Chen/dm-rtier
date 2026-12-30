@@ -107,6 +107,11 @@ h_dump=$("$DMRADM" --status "$CACHE" -H 2>/dev/null)
 assert_contains "the -H alias prints the heat table" "$h_dump" "    chunk "
 assert_eq "the -H alias lists every chunk" "$nr_chunks" \
 	"$(printf '%s\n' "$h_dump" | grep -c '^    chunk ')"
+assert_contains "the heat histogram is 64 power-law buckets" "$h_dump" \
+	"64 power-law buckets, 8 rows x 8 columns"
+assert_contains "the heat histogram starts at 0" "$h_dump" "0-100:"
+assert_contains "the heat histogram ends at 65535" "$h_dump" \
+	"42406-65535:"
 
 
 # heat-hist must be present and sum to nr_chunks (the snapshot covers the
@@ -197,7 +202,7 @@ set_target_param "$DM" reclaim_cache_free_hwm 0
 set_target_param "$DM" tier_enable 1
 set_target_param "$DM" tier_promote_ghost 0
 set_target_param "$DM" tier_promote_heat 1
-set_target_param "$DM" tier_promote_heat_min 1
+set_target_param "$DM" tier_promote_heat_min 2
 
 # Demote one chunk (records DIR_OUT), then re-heat it: heat >= min but
 # the OUT cooldown must skip it from batch promotion.
@@ -256,7 +261,7 @@ set_target_param "$DM" reclaim_cache_free_hwm 0
 set_target_param "$DM" tier_enable 1
 set_target_param "$DM" tier_promote_ghost 0
 set_target_param "$DM" tier_promote_heat 1
-set_target_param "$DM" tier_promote_heat_min 1
+set_target_param "$DM" tier_promote_heat_min 2
 # Promote mark 70 with reclaim floor 60 puts the in-band (NONE) band at
 # [60, 70): free 4/6 = 66% lands there and selects the swap path.
 set_target_param "$DM" tier_promote_free_hwm 70

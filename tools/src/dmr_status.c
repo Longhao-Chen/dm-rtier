@@ -1009,7 +1009,7 @@ static void dmr_status_print_legacy(struct dmr_status_view *v)
 			unsigned int h;
 
 			printf(", heat-hist");
-			for (h = 0; h < 32; h++)
+			for (h = 0; h < DMR_HEAT_HIST_BUCKETS; h++)
 				printf(" %u", st->promote.heat_hist[h]);
 			printf(", heat-top");
 			for (h = 0; h < st->promote.heat_top_nr; h++)
@@ -1318,12 +1318,16 @@ static void status_print_diagnostics(const struct dmr_status_state *st)
 	if (p->seen)
 		printf("  Heat sum         %llu\n", p->heat_sum);
 	if (p->heat_ext_seen) {
-		printf("  Heat histogram (8 heat values per bucket)\n");
+		printf("  Heat histogram (64 power-law buckets, 8 rows x 8 columns)\n");
 		for (i = 0; i < DM_ARRAY_SIZE(p->heat_hist); i++) {
-			if (i % 4 == 0)
-				printf("    %3u-%-3u:", i * 8, (i + 4) * 8 - 1);
+			if (i % 8 == 0) {
+				unsigned int lo, hi;
+
+				dmr_heat_hist_row_range(i / 8, &lo, &hi);
+				printf("    %u-%u:", lo, hi);
+			}
 			printf(" %u", p->heat_hist[i]);
-			if (i % 4 == 3)
+			if (i % 8 == 7)
 				printf("\n");
 		}
 		printf("  Heat top (chunk:heat)%s", p->heat_top_nr ? "\n" : " none\n");
@@ -1619,7 +1623,7 @@ static void dmr_status_print_json(struct dmr_status_view *v)
 			unsigned int h;
 
 			printf(", \"heat_hist\": [");
-			for (h = 0; h < 32; h++)
+			for (h = 0; h < DMR_HEAT_HIST_BUCKETS; h++)
 				printf("%s%u", h ? "," : "", st->promote.heat_hist[h]);
 			printf("], \"heat_top\": [");
 			for (h = 0; h < st->promote.heat_top_nr; h++)

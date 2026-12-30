@@ -193,6 +193,13 @@ int dmr_status_parse_tier(char **save, char **tok,
  * the tier segment). The eff-* fields are the kernel-computed
  * effective switch states, not sysfs echoes.
  */
+#define DMR_HEAT_HIST_BUCKETS 64
+#define DMR_HEAT_HIST_ROWS (DMR_HEAT_HIST_BUCKETS / 8)
+
+/* Display-only row range of the power-law heat histogram (8 rows). */
+void dmr_heat_hist_row_range(unsigned int row, unsigned int *lo,
+			     unsigned int *hi);
+
 struct dmr_status_promote {
 	bool		seen;
 	unsigned long long scans, moved, ghost, submits, retries, aborts,
@@ -210,7 +217,7 @@ struct dmr_status_promote {
 			   ghost_hit_cooldown;
 	/* Heat snapshot extension (append-only tail). */
 	bool		heat_ext_seen;
-	unsigned int	heat_hist[32];
+	unsigned int	heat_hist[DMR_HEAT_HIST_BUCKETS];
 	unsigned int	heat_top_nr;
 	struct {
 		unsigned int	chunk;

@@ -335,7 +335,7 @@ set_target_param "$DM15" reclaim_cache_free_hwm 0
 set_target_param "$DM15" tier_enable 1
 set_target_param "$DM15" tier_promote_ghost 1
 set_target_param "$DM15" tier_promote_heat 1
-set_target_param "$DM15" tier_promote_heat_min 1
+set_target_param "$DM15" tier_promote_heat_min 2
 set_module_param "$SLICE_P" 16384
 
 # Demote the chunk: ghost on so the entry is pushed.

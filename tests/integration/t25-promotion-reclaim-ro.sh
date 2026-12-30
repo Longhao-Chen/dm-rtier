@@ -462,6 +462,76 @@ assert_no_kernel_oops "a degraded tertiary/checkpoint zone does not fault"
 cleanup_tracked
 
 # ---------------------------------------------------------------------------
+# 7. Successful pass that closes the gate resets err_streak
+#
+# Bring the failure streak to the cap with the real -EIO injector, then
+# clear the injector and drive one successful demotion with the hwm mark
+# placed so that success raises free above it: the worker tail takes the
+# !rtier_should_reclaim() early return, which must still clear the streak.
+# Re-arm -EIO with the gate open: a reset streak retries to the cap again
+# (four abort logs), while a stale streak==4 backs off on the first error
+# (only one abort).
+# ---------------------------------------------------------------------------
+new_pair || { fail "create devices"; print_summary "$TITLE"; exit 1; }
+start_pair || { fail "start target"; print_summary "$TITLE"; exit 1; }
+
+# Fill 4 of 6 cache zones: free 2/6 = 33% stays above hwm 20, so the fill
+# itself does not trigger reclaim.
+set_target_param "$DM" reclaim_cache_free_hwm 20
+for _c in $C2 $C3 $C4 5; do
+	dd if=/dev/zero of="/dev/mapper/$DM" bs=1M count=64 \
+		seek=$((_c * 64)) conv=fsync status=none
+done
+assert_eq "the fill leaves 2 of 6 cache zones free" "2" \
+	"$(cache_free "$DM")"
+
+# hwm 40: free 33% is below the mark (needs reclaim), but one successful
+# migration raises free to 3/6 = 50%, closing the gate at the worker tail.
+set_target_param "$DM" reclaim_cache_free_hwm 40
+set_target_param "$DM" reclaim_heartbeat 60
+set_module_param "$INVAL_P" 5
+dmesg_mark
+dmsetup message "$DM" 0 reclaim >/dev/null 2>&1
+STREAK_MAX=4
+burst=0
+for _i in $(seq 1 30); do
+	burst=$(dmesg_since | grep -c "demotion aborted")
+	[ "$burst" -ge "$STREAK_MAX" ] && break
+	sleep 1
+done
+assert_true "the initial error burst reaches the streak bound" \
+	[ "$burst" -ge "$STREAK_MAX" ]
+
+# Let the worker settle on the 60 s heartbeat, clear the injector and
+# drive exactly one successful pass through a fresh reclaim message.
+sleep 2
+set_module_param "$INVAL_P" 0
+dmsetup message "$DM" 0 reclaim >/dev/null 2>&1
+wait_free "$DM" 3 || fail "one successful pass migrates one cache zone"
+assert_eq "the success is not followed by an immediate retry" "3" \
+	"$(cache_free "$DM")"
+
+# Reopen the gate (free 50% < hwm 60), re-arm -EIO and drive the next
+# burst. With the reset in place it takes four aborts again; without it
+# the stale streak caps on the very first error and only one is logged.
+set_target_param "$DM" reclaim_cache_free_hwm 60
+set_module_param "$INVAL_P" 5
+dmesg_mark
+dmsetup message "$DM" 0 reclaim >/dev/null 2>&1
+rebound=0
+for _i in $(seq 1 12); do
+	rebound=$(dmesg_since | grep -c "demotion aborted")
+	[ "$rebound" -ge "$STREAK_MAX" ] && break
+	sleep 1
+done
+assert_true "a successful pass resets err_streak (next burst retries to the cap)" \
+	[ "$rebound" -ge "$STREAK_MAX" ]
+set_module_param "$INVAL_P" 0
+assert_no_kernel_oops "the err_streak reset scenario does not fault"
+
+cleanup_tracked
+
+# ---------------------------------------------------------------------------
 # Three-piece invariant: no oops, module refcount back to zero
 # ---------------------------------------------------------------------------
 

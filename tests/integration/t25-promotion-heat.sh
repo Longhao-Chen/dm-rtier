@@ -102,7 +102,7 @@ set_target_param "$DM" reclaim_cache_free_hwm 0
 set_target_param "$DM" tier_enable 1
 set_target_param "$DM" tier_promote_ghost 0
 set_target_param "$DM" tier_promote_heat 1
-set_target_param "$DM" tier_promote_heat_min 8
+set_target_param "$DM" tier_promote_heat_min 16
 
 demote_chunk_aged "$C2" || fail "migrate the cold chunk"
 demote_chunk_aged "$C3" || fail "migrate the hot chunk"
@@ -145,7 +145,7 @@ set_target_param "$DM" reclaim_cache_free_hwm 0
 set_target_param "$DM" tier_enable 1
 set_target_param "$DM" tier_promote_ghost 0
 set_target_param "$DM" tier_promote_heat 1
-set_target_param "$DM" tier_promote_heat_min 8
+set_target_param "$DM" tier_promote_heat_min 16
 
 demote_chunk_aged "$C2" || fail "migrate the chunk"
 set_target_param "$DM" reclaim_cache_free_hwm 60
@@ -153,10 +153,9 @@ set_target_param "$DM" reclaim_cache_free_hwm 60
 # 40 unaligned 4K writes below the write pointer: buffered writes (a
 # buffer zone holds them), each heating the SMR-resident chunk. This
 # is the high-cost pattern promotion exists for (bzone + reclaim_buf
-# merge back into the SMR). 40 (not 16) so the heat survives the aging
-# halvings before the scan promotes it (batch cooldown is
-# bypassed via migrate_debug_cooldown_secs=1, but the aging scan still
-# halves heat once before the enqueue decision).
+# merge back into the SMR). 40 (not 16) leaves headroom: the candidate
+# threshold compares the pre-age heat, while the queue/swap ranking uses
+# the halved value, so keep both comfortably above the floor.
 for _w in $(seq 1 40); do
 	dd if=/dev/zero of="/dev/mapper/$DM" bs=4K count=1 \
 		seek=$((C2 * 16384 + _w)) conv=fsync status=none
@@ -182,7 +181,7 @@ set_module_param "$HWM_P" 0
 set_module_param "$ENABLE_P" 1
 set_module_param "$GHOST_P" 0
 set_module_param "$HEAT_P" 1
-set_module_param "$MIN_P" 8
+set_module_param "$MIN_P" 16
 
 "$DMRADM" --format "$CACHE9" "$ZDEV9" --force --label="$DM9" \
 	>/dev/null 2>&1
@@ -201,6 +200,13 @@ for _i in $(seq 1 30); do
 	[ "$(cache_free "$DM9")" -ge 30 ] && break
 	sleep 1
 done
+# Under u16 heat the demoted chunk's residual heat can outlive the fill:
+# while the free percentage is above the promote mark the aging scan
+# would batch-promote it and skew the free-zone count. Park the candidate
+# threshold above the pre-age heat max (65535) before opening the
+# promote gate; the aging pass keeps halving heat, so the residual is
+# gone before the swap reads).
+set_target_param "$DM9" tier_promote_heat_min 65536
 set_target_param "$DM9" reclaim_cache_free_hwm 60
 
 for _c in $(seq 5 16); do
@@ -211,16 +217,19 @@ sync
 assert_eq "the fill lands at 60% free (below the promotion mark)" "18" \
 	"$(cache_free "$DM9")"
 
-# The cache fill above just wrote every SSD chunk, so each cache chunk
-# is at heat 255 (max cache heating). The swap veto (hot > victim,
-# strict) would therefore veto the swap unless the SMR candidate is
-# strictly hotter than the coldest SSD chunk. Age the freshly-written
-# cache chunks down first, then saturate the SMR chunk's heat with
-# O_DIRECT 4K reads (each read is one bio = one heat bump; 255 bumps
-# saturate the u8), so the swap sees hot(255) > victim(aged down).
+# The fill above gives every cache chunk substantial (u16) heat. The swap
+# veto (hot > victim, strict) would veto the swap unless the SMR candidate
+# is strictly hotter than the coldest SSD chunk. Age the freshly-written
+# cache chunks down first, then heat the SMR chunk with O_DIRECT 4K reads
+# (each read is one bio = one heat bump); the u16 ceiling is far above the
+# 255 bumps, so the candidate ends up hotter than the aged victims.
 sleep 12
 dd if="/dev/mapper/$DM9" of=/dev/null bs=4K count=255 \
 	iflag=direct skip=$((C2 * 16384)) status=none
+# Let the reads land while the candidate threshold is still parked, then
+# restore it for the swap scan: the demoted chunk's residual heat did not
+# trigger a batch promotion during the fill/sleep (see above).
+set_target_param "$DM9" tier_promote_heat_min 16
 # The in-band swap  promotes the hot chunk and evicts one
 # coldest victim (net zero, hot set flows) instead of refusing - the fix
 # for the free hysteresis defect.
@@ -308,7 +317,7 @@ set_target_param "$DM" reclaim_cache_free_hwm 0
 set_target_param "$DM" tier_enable 1
 set_target_param "$DM" tier_promote_ghost 0
 set_target_param "$DM" tier_promote_heat 1
-set_target_param "$DM" tier_promote_heat_min 1
+set_target_param "$DM" tier_promote_heat_min 2
 
 demote_chunk_aged "$C2" || fail "migrate the chunk"
 set_target_param "$DM" reclaim_cache_free_hwm 60

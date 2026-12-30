@@ -782,7 +782,7 @@ PARAMS=(
 	"ckpt_disable=0" "ckpt_interval_ms=60000" "discard_batch_count=64"
 	"tier_enable=1" "tier_promote_ghost=1" "tier_promote_heat=1"
 	"tier_heat_age_period=60" "migrate_batch=1" "migrate_emergency_free_hwm=10"
-	"tier_promote_free_hwm=20" "tier_promote_heat_min=1" "tier_shadow=1"
+	"tier_promote_free_hwm=20" "tier_promote_heat_min=2" "tier_shadow=1"
 	"tier_shadow_pressure=100" "reclaim_cache_free_hwm=20" "reclaim_heartbeat=10"
 )
 

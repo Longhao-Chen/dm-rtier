@@ -70,12 +70,34 @@ dd if="/dev/mapper/$DM" of=/dev/null bs=1M count=64 skip=$((C4 * 64)) \
 	status=none
 assert_eq "the fill leaves 4 of 6 cache zones free" "4" "$(cache_free "$DM")"
 
-# Repeated reads of the SMR chunk: every read submits, every submit is
-# refused by the gate at the worker entry (gated grows), the chunk
-# stays on the SMR.
+# Repeated reads of the SMR chunk while the gate is closed: the first
+# submission is refused by the gate at the worker entry (gated grows)
+# and arms the ghost cooldown; later reads inside the window neither
+# resubmit nor promote (ghost-hit-cooldown/promoting skip), and the
+# chunk stays on the SMR.
 for _r in 1 2 3 4 5; do read_chunk4k "$DM" "$C2"; done
 assert_true "the closed gate refuses the promotions (gated grows)" \
 	wait_promo "$DM" gated 1
+# Poll quickly for the cooldown so the follow-up read is still inside the
+# 1 s window armed by promotion_setup.
+armed=0
+for _i in $(seq 1 100); do
+	if [ "$(promote_field "$DM" cooldowns)" -ge 1 ]; then
+		armed=1
+		break
+	fi
+	sleep 0.02
+done
+assert_eq "the gate refusal arms the ghost cooldown" "1" "$armed"
+assert_eq "the closed gate produced exactly one submit" "1" \
+	"$(promote_field "$DM" submits)"
+# One more read inside the window must be skipped by the cooldown skip
+# path, not turned into a fresh request_id.
+read_chunk4k "$DM" "$C2"
+assert_true "reads inside the cooldown are skipped" \
+	[ "$(promote_field "$DM" ghost-hit-cooldown)" -ge 1 ]
+assert_eq "the cooldown skip added no submit" "1" \
+	"$(promote_field "$DM" submits)"
 assert_eq "the gate keeps the chunk on the SMR (moved)" "0" \
 	"$(promote_field "$DM" moved)"
 assert_eq "the gate keeps the chunk on the SMR (cache free)" "4" \
@@ -88,11 +110,12 @@ dmsetup message "$DM" 0 reclaim >/dev/null 2>&1
 wait_free "$DM" 6 || fail "drain the cache fill"
 set_target_param "$DM" reclaim_cache_free_hwm 60
 
-# First read: ghost hit -> submit -> promotion lands (with the usual
-# active-zone retry rounds).
+# The gate-rejected reads above armed the ghost cooldown (1 s in this
+# suite via promotion_setup); let it expire before the trigger read.
+sleep 2
 seq0=$(seq_free "$DM")
 read_chunk4k "$DM" "$C2"
-assert_true "the first read promotes the chunk back to the SSD" \
+assert_true "the post-cooldown read promotes the chunk back to the SSD" \
 	wait_promo "$DM" moved 1
 assert_eq "the promotion consumed one cache zone" "5" "$(cache_free "$DM")"
 assert_true "the promotion freed one sequential zone" \

@@ -327,7 +327,7 @@ struct rtier_promote {
 	struct delayed_work	scan_work; /* heat aging / candidate scan */
 	struct workqueue_struct *wq;	/* ordered, own instance */
 	struct rtier_copy_ctx	copy_ctx; /* own kcopyd client, see dm-rtier.h */
-	u8			*heat;	/* per-chunk heat, nr_chunks bytes */
+	u16			*heat;	/* per-chunk heat, 2 * nr_chunks bytes */
 	/* Per-chunk migration cooldown: the last migration
 	 * jiffies (0 = never) and its direction (RTIER_MIGRATE_DIR_*), one
 	 * entry per chunk. kvcalloc'd in ctr / kvfree'd in dtr; lock-free
@@ -521,7 +521,7 @@ struct rtier_params {
 	unsigned int		lru_throttle_hz;
 	unsigned int		flush_period;	/* seconds, [1,3600] */
 	unsigned int		copy_throttle;	/* percent, [1,100] */
-	unsigned int		swap_heat_margin; /* swap 最小热差, [0,255], 0 = 现状 */
+	unsigned int		swap_heat_margin; /* swap 最小热差, [0,65535], 0 = 现状 */
 };
 
 /*
@@ -816,9 +816,13 @@ int rtier_load_mapping(struct rtier_metadata *zmd);
  * Functions defined in dm-rtier-promote.c (metadata layer internal:
  * the bio path and the reclaim demotion path call these directly).
  */
-int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
-			  unsigned int chunk, enum req_op op, bool preflight,
-			  struct rtier_bitmap_pins *pins);
+int rtier_promote_shadow_write_invalidate(struct rtier_metadata *zmd,
+					  struct dm_zone *dzone,
+					  unsigned int chunk, bool preflight,
+					  struct rtier_bitmap_pins *pins);
+void rtier_promote_bio_observe(struct rtier_metadata *zmd,
+			       struct dm_zone *dzone, unsigned int chunk,
+			       enum req_op op);
 void rtier_promote_push(struct rtier_metadata *zmd, unsigned int chunk);
 /*
  * Deferred free/reset of a hard sequential zone freed by a migration

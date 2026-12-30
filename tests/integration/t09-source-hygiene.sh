@@ -153,6 +153,18 @@ umaxzones=$(grep -oP '^#define DMR_MAX_ZONES\s+\K.*' "$TOOLS_DIR/src/dmr.h" | \
 assert_eq "zone-count bound is set" "(1U<<20)" "$kmaxzones"
 assert_eq "kernel and tool zone-count bound agree" "$kmaxzones" "$umaxzones"
 
+# The heat histogram bucket count is declared twice (shared heat header for
+# the kernel/unit builds, dmr_internal.h for dmradm). A drift makes the
+# --status parser read the wrong number of heat-hist tokens, which silently
+# corrupts the rest of the debug extension.
+kheatbuckets=$(grep -oP '^#define RTIER_HEAT_HIST_BUCKETS\s+\K[0-9]+' \
+	"$PROJECT_DIR/shared/dm-rtier-tier-heat.h")
+uheatbuckets=$(grep -oP '^#define DMR_HEAT_HIST_BUCKETS\s+\K[0-9]+' \
+	"$TOOLS_DIR/src/dmr_internal.h")
+assert_eq "heat-histogram bucket count is set" "64" "$kheatbuckets"
+assert_eq "kernel and tool heat-histogram bucket count agree" \
+	"$kheatbuckets" "$uheatbuckets"
+
 # The checkpoint mirror size arithmetic (slot blocks, per-block CRC array
 # block count) is duplicated as well: both sides must derive the slot
 # addresses the same way or the mirror and the recovery tool address

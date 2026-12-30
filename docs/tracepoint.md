@@ -205,10 +205,20 @@ u8 op, u8 status, u16 flags
 u64 request_id
 u32 chunk, u32 src_zone, u32 dst_zone
 u64 bytes
-u32 heat
+u32 heat   /* units vary by event; see the note below */
 s32 score
 u64 meta
 ```
+
+`heat` 的口径分三类，不能跨类直接比较：
+
+- **扫描决策事件**：`SCAN_CANDIDATE`、`SCAN_SKIP_HEAT_MIN`、`SCAN_SKIP_COOLDOWN`、
+  `SCAN_SKIP_NOT_SMR`、扫描侧 `GATE_REJECT` 使用本轮扫描的**折半前**热度，
+  可互相比较；
+- **swap 决策事件**：`SWAP_ATTEMPT`、`SWAP_VETO` 使用候选的**折半后**热度，
+  与受害侧同口径（用于 `hot - victim > margin`），不可与扫描决策事件直接比较；
+- **worker/ghost/enqueue 等事件**：使用发射时 `READ_ONCE(promote->heat[chunk])`
+  的**活数组快照**，与当轮扫描快照也不保证同值。
 
 `rtier_reclaim` 追加：
 
@@ -311,6 +321,20 @@ map 路径在入口先做实例 fast 检查和 `sample:N` 采样；只有抽中�
 | 14 | map_published | 映射已在内存发布（**非 durable**） |
 | 15 | abort | 复制放弃 |
 | 16 | give_up | 请求放弃/目标已消失 |
+
+在同一个持续 active 的 trace 会话内，且 target 未进入 suspend/dtr/删除/
+dying 时，发过 START 的 promote 请求必须以 `MAP_PUBLISHED` 或 `GIVE_UP`
+结束：-EINTR 重试耗尽补同 request_id 的 `GIVE_UP`（reason=EINTR），目标已
+达成/源已不是 SMR 的冗余请求也补 `GIVE_UP`。以下生命周期边界/显式例外不
+保证逐请求终态：
+- collector stop/off 或 session 切换：旧 session 的未决请求不会再有事件；
+- suspend/reload：trace 在 promote quiesce 之前停用，排队请求保留到恢复，
+  仍绑定旧 session_id/generation，不能补进旧会话；worker 的 active-zone
+  suspend 返回和 -EINTR 后 suspend 返回都不补终态；
+- dtr/删除目标：`rtier_promote_dtr()`/quiesce 丢弃队列与 workqueue；设备
+  dying 时 worker 直接返回，均不逐请求发终态；
+- 运行期 `tier_enable` 关闭触发的 `rtier_promote_drain()`：排队请求被静默
+  清空，由 `drained` 计数代表，不逐请求发终态（显式 target-side 例外）。
 
 ### 6.3 reclaim action
 
@@ -518,9 +542,12 @@ dmrt-trace decode DIR/events.bin > events.csv
 输出每条记录一行，带 `record,type=<dispatch|promote|reclaim>,seq=...,cpu=...,ts=...`
 前缀和对应 `dispatch`/`promote`/`reclaim` 字段；`op`/`status`/`action`/`origin`/
 `reason` 以符号名输出（未知值打印 `UNKNOWN`），promote/reclaim 的 `status` 是
-（负）errno，常见值打印成 `-EIO` 这类名字、其余保留数字。未知类型、长度不符、
-截断、短文件头/记录头/body 都非零退出。解码器只按文件
-`file_schema_version`/body 宽度/`len` 校验，不重新读取 raw format。
+（负）errno（0 输出 `OK`），常见值打印成 `-EIO` 这类名字、其余保留数字。
+例外：`action=ENQUEUE_FAIL` 是入队决策事件，`status` 固定为 0，失败类别由
+`reason`（`CACHE`/`RECLAIM`/`QUEUED`/`FULL`/`OTHER`）表达；不要把它的
+`status` 当 errno 读。未知类型、长度不符、截断、短文件头/记录头/body 都非零
+退出。解码器只按文件 `file_schema_version`/body 宽度/`len` 校验，不重新读取
+raw format。
 
 ## 8. 文件格式
 

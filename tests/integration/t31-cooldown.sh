@@ -42,7 +42,7 @@ CACHE=$(loop_create cool-cache 640M) || \
 # Pin the scan period + heat min + the debug cooldown override before
 # the first --start (the scan arms its timer and reads these at ctr).
 set_module_param "$PERIOD_P" 5
-set_module_param "$MIN_P" 1
+set_module_param "$MIN_P" 2
 set_module_param "$COOL_P" 120
 
 "$DMRADM" --format "$CACHE" "$ZDEV" --force --label="$DM" \
@@ -88,9 +88,9 @@ for _c in 0 1 3 4 5 6; do
 done
 sync
 
-# Re-heat the just-demoted chunk: a couple of reads give heat >= 2, so
-# the scan's halving leaves it at >= 1 (the candidate threshold). Every
-# scan within the 120 s cooldown window must skip it.
+# Re-heat the just-demoted chunk: a couple of reads give pre-age heat
+# >= 2 (the candidate threshold), so the scan considers it. Every scan
+# within the 120 s cooldown window must still skip it.
 for _r in $(seq 1 4); do
 	dd if="/dev/mapper/$DM" of=/dev/null bs=4K count=1 \
 		skip=$((C2 * 16384)) status=none

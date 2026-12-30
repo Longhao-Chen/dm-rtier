@@ -158,7 +158,9 @@ struct rtier_promote_status {
 	unsigned long long	gated;
 	unsigned long long	alloc_fail;
 	unsigned long long	heat_sum;
-	/* Per-chunk heat snapshot (bounded status repr). */
+	/* Heat snapshot (64-bucket histogram + top-K), copied from
+	 * promote->lock in one critical section so heat-hist/heat-top/
+	 * heat_sum all come from the same aging pass. */
 	unsigned int		heat_hist[RTIER_HEAT_HIST_BUCKETS];
 	unsigned int		heat_top_nr;
 	struct rtier_heat_topk	heat_top[RTIER_HEAT_TOP_MAX];
@@ -747,8 +749,13 @@ struct rtier_mblock *rtier_get_mblock_fast(struct rtier_metadata *zmd,
  * (P1, which does blkdev_report_zones - a submit+wait - inside) or
  * when the zone would need a reset on this path (P6). pins carries
  * the shadow bitmap pins for the write fast path (P2, D2 stage) and
- * is NULL otherwise. Worker and all other callers pass preflight
- * false and pins NULL and see exactly the historical behaviour.
+ * is NULL otherwise. For a mapped cache zone a write invalidates the
+ * chunk's shadow here (rtier_promote_shadow_write_invalidate()); the
+ * heat / hit-rate / ghost observation is deliberately NOT done here
+ * and is the caller's responsibility exactly once per bio
+ * (rtier_promote_bio_observe()). Worker and all other callers pass
+ * preflight false and pins NULL and see exactly the historical
+ * behaviour.
  */
 struct dm_zone *rtier_get_chunk_mapping(struct rtier_metadata *zmd,
 				      unsigned int chunk, enum req_op op,
@@ -887,13 +894,15 @@ enum rtier_migrate_dir rtier_migrate_decide(struct rtier_metadata *zmd);
 void rtier_migrate_record(struct rtier_metadata *zmd, unsigned int chunk,
 			  u8 dir);
 /*
- * Shadow observation and bitmap sync for a cache-resident chunk
- * discard, called from the target discard path
+ * Shadow lookup and bitmap sync for a cache-resident chunk discard,
+ * called from the target discard path
  * (rtier_handle_discard()) with the metadata read lock held, BEFORE
- * the cache bitmap invalidation. Counts the discard in the
- * unconditional hit-rate observation and pins the chunk's shadow (or
- * returns NULL when there is none). The caller must then hold the
- * flush lock across the cache bitmap invalidation and the
+ * the cache bitmap invalidation. Pins the chunk's shadow (or
+ * returns NULL when there is none); the caller counts the discard
+ * once in the unconditional hit-rate observation with
+ * rtier_promote_discard_observed() after this function returned
+ * without -EAGAIN. The caller must then hold the flush lock across
+ * the cache bitmap invalidation and the
  * rtier_promote_cache_discard_end() call so that both bitmaps land
  * in the same flush batch.
  *
@@ -917,18 +926,39 @@ void rtier_shadow_status(struct rtier_metadata *zmd,
 			 struct rtier_shadow_status *st);
 
 /*
- * Access-pattern observation for the bio path (shadow hit counting,
- * shadow write invalidation, heat and ghost submission), called from
- * the chunk mapping path. With preflight true (inline fast path) the
- * shadow write invalidation pins the shadow bitmap into pins (P2:
- * inside the promote->lock critical section, after the lookup and
- * before any table consumption); a pin failure returns -EAGAIN
- * without touching any shadow state and the caller hands the bio to
- * the worker.
+ * Shadow write invalidation for a mapped cache zone, called from the
+ * chunk mapping path (rtier_get_chunk_mapping()) for op WRITE only,
+ * with the map lock held. With preflight true (inline fast path) the
+ * shadow bitmap is pinned into pins (P2: inside the promote->lock
+ * critical section, after the lookup and before any table
+ * consumption); a pin failure returns -EAGAIN without touching any
+ * shadow state and the caller hands the bio to the worker.
  */
-int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
-			  unsigned int chunk, enum req_op op, bool preflight,
-			  struct rtier_bitmap_pins *pins);
+int rtier_promote_shadow_write_invalidate(struct rtier_metadata *zmd,
+					  struct dm_zone *dzone,
+					  unsigned int chunk, bool preflight,
+					  struct rtier_bitmap_pins *pins);
+
+/*
+ * Access-pattern observation for one bio (shadow/cache hit counters,
+ * SMR hit counters, heat, ghost submission). Called exactly once per
+ * bio that completed a chunk mapping: the worker right after
+ * rtier_get_chunk_mapping() returned a zone, the inline fast path
+ * after rtier_handle_*() returned without -EAGAIN and before
+ * rtier_put_chunk_mapping(). The zone must be active/mapped. No map
+ * lock is required.
+ */
+void rtier_promote_bio_observe(struct rtier_metadata *zmd,
+			       struct dm_zone *dzone, unsigned int chunk,
+			       enum req_op op);
+
+/*
+ * Count a cache-resident discard in the unconditional hit-rate
+ * observation. Called by rtier_handle_discard() exactly once per
+ * non-deferred discard (a P4 preflight defer returns before the call;
+ * the worker replay calls it instead).
+ */
+void rtier_promote_discard_observed(struct rtier_metadata *zmd);
 
 /*
  * Functions defined in dm-rtier-target.c

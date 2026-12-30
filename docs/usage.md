@@ -382,7 +382,7 @@ PARAMETERS (effective for this target)
 > 复述每个字段）。
 
 默认报告保留内核状态中的热度摘要（`heat-hist` 直方图、`heat-top` 和 `vetoed` 等可用
-字段）。`-H` / `--heat` 另从 `/sys/kernel/debug/dm-rtier/<dm名>/heat` 读取并追加
+字段；`heat-hist` 是 64 个幂律桶（m=0.3），人类输出按 8 行 × 8 列显示，行标为热度范围）。`-H` / `--heat` 另从 `/sys/kernel/debug/dm-rtier/<dm名>/heat` 读取并追加
 完整的逐 chunk 热度表，也可与 `--json` 一起使用。debugfs 未挂载或 `heat` 不可读时，
 只发警告并保留正常状态报告，不视为失败。
 
@@ -451,12 +451,12 @@ UUID。
 | `tier_enable` (uint) | 1（=开） | SMR→SSD 提升**总开关** | 0 = 所有提升路径禁用（等于旧行为）；ghost/heat/shadow 都需它=1 |
 | `tier_promote_ghost` (uint) | 1 | ghost 立即提升（冷读后立即提回 SSD） | 需 `tier_enable=1` |
 | `tier_promote_heat` (uint) | 1 | 热图批量提升 | 需 `tier_enable=1` |
-| `tier_heat_age_period` (uint) | 600 | 热老化/提升扫描周期（秒） | 钳制 [1, 86400]；周期变更只影响下一次 arming |
+| `tier_heat_age_period` (uint) | 400 | 热老化/提升扫描周期（秒） | 钳制 [1, 86400]；周期变更只影响下一次 arming |
 | `migrate_batch` (uint) | 8 | 每次扫描入队上限（快回收 + 慢提升/交换共用） | 钳制 [1, 16] |
 | `migrate_emergency_free_hwm` (uint) | 10 | 紧急空闲阈值：free < 此值时慢路径（提升/swap）停、快路径全速逐冷 | 0 禁用紧急模式；须严格低于回收地板 |
 | `tier_promote_free_hwm` (uint) | 30 | 仅当 cache 空闲百分比 ≥ 此值才提升 | >100 钳到 100 |
-| `tier_promote_heat_min` (uint) | 8 | 批量提升候选的最小热度 | 越大越保守，提升越少 |
-| `swap_heat_margin` (uint) | 0 | 带内 swap 的绝对热差门槛：仅当 `hot − victim > margin` 才交换 | 钳制 [0, 255]；0 = 原「严格 hot > victim」，255 ≈ 关闭 swap；相等或不达门槛即否决（计数进 migrate 的 `vetoed`） |
+| `tier_promote_heat_min` (uint) | 16 | 批量提升候选的最小热度 | 候选判定用**折半前**热度；有效阈值 0..65535，无钳制，≥65536 等价于关闭 batch 提升。默认 16 等价于旧版「折半后 ≥8」 |
+| `swap_heat_margin` (uint) | 0 | 带内 swap 的绝对热差门槛：仅当 `hot − victim > margin` 才交换 | 钳制 [0, 65535]；0 = 原「严格 hot > victim」，65535 ≈ 关闭 swap；相等或不达门槛即否决（计数进 migrate 的 `vetoed`） |
 | `tier_shadow` (uint) | 1 | 提升的 chunk 保留 SMR 冗余副本（零回写驱逐） | 需 `tier_enable=1`；关掉会异步排空已持有影子 |
 | `tier_shadow_pressure` (uint) | 10 | unmap 顺序区百分比低于此值即回收最老影子 | 0 禁用压力回收，>100 钳到 100 |
 | `reclaim_cache_free_hwm` (uint) | 20 | cache 空闲百分比 ≥ 此值即停止回收；**值越低缓存留得越满** | **0 是「关闭门」哨兵，不是「阈值 0%」**（=恒回收，无条件回收、SSD 最空）；见下方指南 |
@@ -826,13 +826,13 @@ Y/N，uint 写整数）与「生效时机」（见下一小节）。以 `reclaim
 | `migrate_batch` | 立即 | uint；钳 [1,16] |
 | `migrate_emergency_free_hwm` | 立即 | uint；0 = 禁用紧急模式 |
 | `tier_promote_free_hwm` | 立即 | uint；>100 钳 100 |
-| `tier_promote_heat_min` | 立即 | uint；越大越保守 |
+| `tier_promote_heat_min` | 立即 | uint；判定用折半前热度，有效 0..65535；无钳制，≥65536 等价于关闭 batch 提升 |
 | `tier_shadow` | 立即 | uint 0/1；转 0 会异步排空已持有影子 |
 | `tier_shadow_pressure` | 立即 | uint；0 禁用压力回收，>100 钳 100 |
 | `reclaim_heartbeat` | **下次 arming** | uint；钳 [1,3600]；0 会 delay-0 热旋（已钳为 1） |
 | `flush_period` | 立即（下一次 flush 周期生效） | uint；钳 [1,3600] |
 | `copy_throttle` | 立即 | uint；钳 [1,100]；100 不限速（=紧急态） |
-| `swap_heat_margin` | 立即 | uint；钳 [0,255]；0 = 严格 `hot > victim`，255 ≈ 关闭 swap |
+| `swap_heat_margin` | 立即 | uint；钳 [0,65535]；0 = 严格 `hot > victim`，65535 ≈ 关闭 swap |
 | `zone_size_mb` | **仅加载时（0444 只读）** | uint；只影响「无元数据的裸表」兜底几何 |
 | `tier_debug_copy_slice` | 立即 | **仅调试，生产禁止置位** |
 | `tier_debug_bdev_dying` | 立即 | **仅调试，生产禁止置位** |

@@ -17,10 +17,11 @@
  * Locking: the single new lock promote->lock covers the ghost table,
  * the heat_cands array and every counter. Lock order is
  * map_lock -> promote->lock (nested only in paths already holding
- * map_lock: the bio-path hit, the demotion push, and the dispatch
- * under map_lock); the worker and the scan take promote->lock alone
- * and never hold it across a kcopyd copy, a flush_lock, an allocation
- * or a wait. The heat array itself is lock-free (READ_ONCE /
+ * map_lock: the bio-path shadow write invalidation, the demotion push,
+ * and the dispatch under map_lock); the worker and the scan take
+ * promote->lock alone and never hold it across a kcopyd copy, a
+ * flush_lock, an allocation or a wait. The heat array itself is
+ * lock-free (READ_ONCE /
  * WRITE_ONCE, benign races: a concurrent increment may be lost) -
  * never add a heat_lock: holding a spinlock across the whole array
  * would stall every bio that holds map_lock and needs this lock.
@@ -28,8 +29,8 @@
 #include "dm-rtier-internal.h"
 #ifdef CONFIG_RTIER_TRACE
 #include "dm-rtier-trace-state.h"
-#include "dm-rtier-trace.h"
 #endif
+#include "dm-rtier-trace.h"
 
 #include <linux/module.h>
 #include <linux/debugfs.h>
@@ -93,7 +94,7 @@ void rtier_tier_promote_heat_set(struct rtier_metadata *zmd, unsigned int v)
 }
 
 
-static unsigned int tier_heat_age_period = 600;
+static unsigned int tier_heat_age_period = 400;
 module_param(tier_heat_age_period, uint, 0644);
 MODULE_PARM_DESC(tier_heat_age_period,
 		 "Heat aging / promotion scan period in seconds (clamped to 1..86400)");
@@ -132,13 +133,13 @@ void rtier_migrate_batch_set(struct rtier_metadata *zmd, unsigned int v)
  * Swap heat margin: the in-band swap only runs when the hottest SMR
  * candidate is hotter than the SSD victim by MORE than this margin
  * (hot - victim > margin). 0 (default) reproduces the plain
- * "hot > victim" veto; 255 effectively disables the swap. Clamped to
- * [0, 255] (heat is u8).
+ * "hot > victim" veto; RTIER_HEAT_MAX effectively disables the swap.
+ * Clamped to [0, RTIER_HEAT_MAX] (heat is u16).
  */
 static unsigned int swap_heat_margin = 0;
 module_param(swap_heat_margin, uint, 0644);
 MODULE_PARM_DESC(swap_heat_margin,
-		 "Swap minimum heat difference over the victim (0..255, 0 = hot > victim only)");
+		 "Swap minimum heat difference over the victim (0..65535, 0 = hot > victim only)");
 
 unsigned int rtier_swap_heat_margin(struct rtier_metadata *zmd)
 {
@@ -168,8 +169,9 @@ MODULE_PARM_DESC(migrate_debug_cooldown_secs,
 /*
  * Debug-only ghost cooldown override (seconds; 0 = the compile-time
  * RTIER_GHOST_COOLDOWN_SECS). The ghost cooldown is the anti-duplicate
- * window set on a ghost entry when its promotion attempts are exhausted:
- * re-reads inside the window do not resubmit. Tests pin it to 1 s so the
+ * window set on a ghost entry whenever a promotion attempt is abandoned
+ * (gate reject, active/-EINTR retry exhaustion, copy error, ...): reads
+ * inside the window do not resubmit. Tests pin it to 1 s so the
  * "post-cooldown re-trigger" scenario does not wait the full 10 s.
  * Test-only; production must leave it at 0. Use set_module_param and
  * restore 0.
@@ -255,10 +257,11 @@ static bool rtier_migrate_in_cooldown(struct rtier_promote *promote,
 	return last && time_before(now, last + cooldown);
 }
 
-static unsigned int tier_promote_heat_min = 8;
+static unsigned int tier_promote_heat_min = 16;
 module_param(tier_promote_heat_min, uint, 0644);
 MODULE_PARM_DESC(tier_promote_heat_min,
-		 "Minimum heat for a batch promotion candidate");
+		 "Minimum pre-aging heat for a batch promotion candidate "
+		 "(0..65535; larger values disable batch promotion)");
 
 unsigned int rtier_tier_promote_heat_min(struct rtier_metadata *zmd)
 {
@@ -435,11 +438,30 @@ static bool rtier_promote_cand_is_smr(struct rtier_metadata *zmd,
  * its resident target zone if any - the target is a real allocation,
  * leaking it would shrink the cache for good. promote->lock is never
  * held across the free (rtier_free_zone() needs map_lock).
+ *
+ * Every abandoned ghost attempt enters the ghost cooldown: a closed
+ * gate, a held reclaim lock, a persistent copy error and the other
+ * give-up exits all leave the entry immediately re-triggerable from
+ * every read otherwise. The read path's ghost-hit-cooldown skip plus
+ * the atomic cooldown_ts/clear-promoting update (promote->lock) keep
+ * a hot chunk from turning each read into a fresh request_id storm.
+ * The cooldown window is set in the same critical section as the
+ * entry reset; an unlocked write after rtier_ghost_entry_init() would
+ * leave a "recovered but no cooldown" window that the next read can
+ * hit.
  */
 #ifdef CONFIG_RTIER_TRACE
 static u8 rtier_promote_req_origin(const struct rtier_promote_req *req,
 				   bool is_ghost);
 #endif
+
+static unsigned long rtier_promote_ghost_cooldown_until(unsigned long now)
+{
+	unsigned int secs = migrate_debug_ghost_cooldown_secs ?
+		migrate_debug_ghost_cooldown_secs : RTIER_GHOST_COOLDOWN_SECS;
+
+	return now + (unsigned long)secs * HZ;
+}
 
 static void rtier_promote_free_target_id(struct rtier_metadata *zmd,
 					 unsigned int target_id)
@@ -458,12 +480,13 @@ static void rtier_promote_free_target_id(struct rtier_metadata *zmd,
 
 static void rtier_promote_give_up(struct rtier_metadata *zmd,
 				  struct rtier_promote_req *req, bool is_ghost,
-				  bool refresh_ts)
+				  bool refresh_ts, u8 reason, bool cooldown)
 {
 	struct rtier_promote *promote = &zmd->migrate.promote;
 	unsigned long now = jiffies;
 	unsigned int target_id;
 
+	(void)reason;
 #ifdef CONFIG_RTIER_TRACE
 	rtier_trace_promote_bound(zmd, req->request_id,
 					  req->trace_session_id, req->trace_generation,
@@ -473,7 +496,7 @@ static void rtier_promote_give_up(struct rtier_metadata *zmd,
 			    req->retry_active + req->retry_eintr,
 			    DMRT_PA_GIVE_UP,
 			    rtier_promote_req_origin(req, is_ghost),
-			    DMRT_REASON_OTHER, 0);
+			    reason, 0);
 #endif
 	spin_lock(&promote->lock);
 	target_id = req->target;
@@ -482,6 +505,11 @@ static void rtier_promote_give_up(struct rtier_metadata *zmd,
 
 		rtier_ghost_entry_init(e, e->req.chunk,
 				       refresh_ts ? now : e->ts);
+		if (cooldown) {
+			e->cooldown_ts =
+				rtier_promote_ghost_cooldown_until(now);
+			promote->cooldowns++;
+		}
 	} else {
 		req->chunk = RTIER_PROMOTE_UNMAPPED;
 		req->retry_active = 0;
@@ -624,6 +652,13 @@ static void rtier_promote_requeue(struct rtier_metadata *zmd,
  * under promote->lock); then clear the promoting bits and the
  * candidate slots. The ghost entries themselves stay: reads re-trigger
  * them after re-enabling. Suspend wins over the drain.
+ *
+ * Trace exception: requests cleared here are intentionally dropped
+ * without a per-request GIVE_UP terminal record (the drained counter
+ * records the loss); see docs/tracepoint.md 6.2. The promote trace is
+ * not allowed to emit under promote->lock, and the drain can span the
+ * whole fixed-size queue, so per-request terminal records would need a
+ * separate unlocked pass.
  */
 static void rtier_promote_drain(struct rtier_metadata *zmd)
 {
@@ -738,6 +773,11 @@ static void rtier_promote_work(struct work_struct *work)
 		rtier_migrate_metadata(promote);
 	unsigned long now = jiffies;
 
+	/*
+	 * dying/degraded/suspend are lifecycle boundaries: queued
+	 * requests get no per-request terminal record here (see
+	 * docs/tracepoint.md 6.2 for the scoped promote trace contract).
+	 */
 	if (rtier_dev_is_dying(zmd))
 		return;
 	if (test_bit(RTIER_PROMOTE_SUSPEND_BIT, &promote->flags))
@@ -956,7 +996,7 @@ static bool rtier_promote_enqueue_cand(struct rtier_metadata *zmd,
 					  RTIER_PROMOTE_UNMAPPED, 0,
 					  READ_ONCE(promote->heat[chunk]), 0, 0,
 					  DMRT_PA_ENQUEUE_FAIL, origin,
-					  rtier_swap_enq_reason(f), -(s8)f);
+					  rtier_swap_enq_reason(f), 0);
 	}
 #endif
 	return ok;
@@ -1045,6 +1085,7 @@ static void rtier_promote_scan(struct work_struct *work)
 	nr_chunks = rtier_nr_chunks(zmd);
 	for (i = 0; i < nr_chunks; i++) {
 		unsigned int heat = READ_ONCE(promote->heat[i]);
+		unsigned int pre_heat = heat;
 
 		/*
 		 * Heat observability snapshot: histogram of the
@@ -1052,11 +1093,12 @@ static void rtier_promote_scan(struct work_struct *work)
 		 * global cold/hot distribution is observed, not just the
 		 * promotion candidates (>= heat_min). The snapshot is taken
 		 * BEFORE the aging halving below, so heat-top reports the
-		 * saturated 255 (not the halved 127) and the upper histogram
-		 * buckets (128..255) are not empty by construction; heat-sum
-		 * is the pre-age access-heat total. The promotion candidate
-		 * collection keeps using the aged value below - observability
-		 * only, the migration behaviour is unchanged.
+		 * saturated RTIER_HEAT_MAX (not the halved value) and
+		 * heat-hist uses 64 power-law buckets over 0..65535
+		 * (m=0.3); heat-sum is the pre-age access-heat total.
+		 * Candidate thresholding uses the pre-age heat below;
+		 * the candidate queue/ranking still stores the aged
+		 * value, so swap keeps comparing aged heats.
 		 */
 		sum += heat;
 		hist[rtier_heat_hist_bucket(heat)]++;
@@ -1071,18 +1113,19 @@ static void rtier_promote_scan(struct work_struct *work)
 			heat = rtier_heat_age(heat);
 		WRITE_ONCE(promote->heat[i], heat);
 		if (rtier_promote_heat_eff(promote) &&
-		    rtier_heat_above_min(heat, rtier_tier_promote_heat_min(zmd)) &&
-		    rtier_heat_topk_add(cands, RTIER_TIER_SCAN_MAXCAND,
-					i, heat))
+		    rtier_heat_above_min(pre_heat,
+					 rtier_tier_promote_heat_min(zmd)) &&
+		    rtier_heat_topk_add_full(cands, RTIER_TIER_SCAN_MAXCAND,
+					     i, heat, pre_heat))
 			nr_cands++;
 #ifdef CONFIG_RTIER_TRACE
-		if (rtier_promote_heat_eff(promote) && heat > 0 &&
-		    !rtier_heat_above_min(heat,
+		if (rtier_promote_heat_eff(promote) && pre_heat > 0 &&
+		    !rtier_heat_above_min(pre_heat,
 					  rtier_tier_promote_heat_min(zmd)) &&
 		    (skip_heat_chunk == RTIER_PROMOTE_UNMAPPED ||
-		     heat > skip_heat)) {
+		     pre_heat > skip_heat)) {
 			skip_heat_chunk = i;
-			skip_heat = heat;
+			skip_heat = pre_heat;
 		}
 #endif
 	}
@@ -1095,7 +1138,7 @@ static void rtier_promote_scan(struct work_struct *work)
 					 cands[i].chunk,
 					 RTIER_PROMOTE_UNMAPPED,
 					 RTIER_PROMOTE_UNMAPPED, 0,
-					 cands[i].heat, 0, 0,
+					 cands[i].pre_heat, 0, 0,
 					 DMRT_PA_SCAN_CANDIDATE,
 					 DMRT_ORIGIN_HEAT,
 					 DMRT_REASON_HEAT, 0);
@@ -1143,7 +1186,7 @@ static void rtier_promote_scan(struct work_struct *work)
 					continue;
 				rtier_promote_scan_trace(zmd, trace_sid, trace_gen, cands[i].chunk,
 					RTIER_PROMOTE_UNMAPPED, 0, 0,
-					cands[i].heat, 0, 0,
+					cands[i].pre_heat, 0, 0,
 					DMRT_PA_GATE_REJECT,
 					DMRT_ORIGIN_HEAT, DMRT_REASON_GATE, 0);
 				break;
@@ -1182,7 +1225,7 @@ static void rtier_promote_scan(struct work_struct *work)
 					rtier_promote_scan_trace(zmd, trace_sid, trace_gen,
 						cands[i - 1].chunk,
 						RTIER_PROMOTE_UNMAPPED, 0, 0,
-						cands[i - 1].heat, 0, 0,
+						cands[i - 1].pre_heat, 0, 0,
 						DMRT_PA_SCAN_SKIP_COOLDOWN,
 						DMRT_ORIGIN_HEAT,
 						DMRT_REASON_COOLDOWN, 0);
@@ -1200,7 +1243,7 @@ static void rtier_promote_scan(struct work_struct *work)
 					rtier_promote_scan_trace(zmd, trace_sid, trace_gen,
 						cands[i - 1].chunk,
 						RTIER_PROMOTE_UNMAPPED, 0, 0,
-						cands[i - 1].heat, 0, 0,
+						cands[i - 1].pre_heat, 0, 0,
 						DMRT_PA_SCAN_SKIP_NOT_SMR,
 						DMRT_ORIGIN_HEAT,
 						DMRT_REASON_NOT_SMR, 0);
@@ -1251,7 +1294,7 @@ static void rtier_promote_scan(struct work_struct *work)
 #ifdef CONFIG_RTIER_TRACE
 					rtier_promote_scan_trace(zmd, trace_sid, trace_gen, c,
 						RTIER_PROMOTE_UNMAPPED, 0, 0,
-						cands[i].heat, 0, 0,
+						cands[i].pre_heat, 0, 0,
 						DMRT_PA_SCAN_SKIP_COOLDOWN,
 						DMRT_ORIGIN_SWAP,
 						DMRT_REASON_COOLDOWN, 0);
@@ -1271,7 +1314,7 @@ static void rtier_promote_scan(struct work_struct *work)
 #ifdef CONFIG_RTIER_TRACE
 					rtier_promote_scan_trace(zmd, trace_sid, trace_gen, c,
 						RTIER_PROMOTE_UNMAPPED, 0, 0,
-						cands[i].heat, 0, 0,
+						cands[i].pre_heat, 0, 0,
 						DMRT_PA_SCAN_SKIP_NOT_SMR,
 						DMRT_ORIGIN_SWAP,
 						DMRT_REASON_NOT_SMR, 0);
@@ -2420,14 +2463,128 @@ static void rtier_shadow_normalize(struct rtier_metadata *zmd, bool sync_reset)
 }
 
 /*
- * Bio-path observation, called unconditionally for every hit on a
- * mapped chunk with the map lock held (the mapping is final here).
+ * Shadow write invalidation for a cache-resident chunk, called from the
+ * chunk mapping path with the map lock held (the mapping is final here,
+ * so the chunk cannot move while the shadow table is touched).
+ *
+ * The invalidation and the dirtying of the shadow bitmap must land in
+ * the same flush batch as the cache bitmap modification that follows
+ * (P1): the caller holds the mblk_sem read lock across both. The shadow
+ * table and the pinned shadow zone are handled under promote->lock
+ * (P2: lookup -> pin atomicity; a pin failure returns -EAGAIN before
+ * any shadow state is touched).
+ *
+ * Observation is deliberately NOT done here. A cache write may be
+ * handed back to the worker after this call (fast-path shape/pin
+ * defer), and the worker's replay would then count the same request
+ * twice. The callers observe exactly once after the mapping is final
+ * (see rtier_promote_bio_observe()).
+ *
+ * Cost note: the invalidation is a whole-zone bitmap clear executed
+ * inline in the chunk mapping path with map_lock held, so one 4K write
+ * to a shadowed chunk serializes all chunk mappings until its (few)
+ * bitmap mblocks are read. Deliberate: the same-batch durability rule
+ * (P1) forbids deferring the clear, and a partial invalidate would
+ * leave the shadow bitmap diverged from the authoritative copy.
+ */
+int rtier_promote_shadow_write_invalidate(struct rtier_metadata *zmd,
+					  struct dm_zone *dzone,
+					  unsigned int chunk, bool preflight,
+					  struct rtier_bitmap_pins *pins)
+{
+	struct rtier_promote *promote = &zmd->migrate.promote;
+	unsigned int shadow_id;
+	struct dm_zone *szone = NULL;
+
+	if (!rtier_is_cache(dzone))
+		return 0;
+
+	/*
+	 * The shadow must stay coherent for as long as a take can consume
+	 * it: rtier_promote_shadow_take() is deliberately NOT gated by the
+	 * switch state (the drain window must still consume existing
+	 * shadows), so this invalidation may not be gated either. With the
+	 * old rtier_shadow_eff_local() gate, turning tier_shadow /
+	 * tier_enable to 0 left a window (the drain is lazy: up to one scan
+	 * period, 400s by default) in which a write diverged the cache copy
+	 * from the shadow; the next reclaim demotion then took the stale
+	 * shadow (zero-writeback eviction) and the write was lost. The
+	 * SUSPEND bit is not a reason to skip either: a demotion running
+	 * before the reclaim quiesce can still take the entry. The NULL
+	 * guard is mandatory now - the old gate covered it through the
+	 * degraded case.
+	 */
+	if (!promote->shadow)
+		return 0;
+
+	spin_lock(&promote->lock);
+	shadow_id = rtier_shadow_get(promote->shadow, chunk);
+	if (shadow_id != RTIER_SHADOW_UNMAPPED) {
+		szone = rtier_get(zmd, shadow_id);
+		/*
+		 * P2: pin the shadow bitmap inside the promote->lock
+		 * critical section, AFTER the lookup and BEFORE any table
+		 * consumption. A pin failure must return before any shadow
+		 * state changes (the table entry stays, no invals, no
+		 * held--): pinning after the consumption would let a failed
+		 * pin leave the entry cleared with the bitmap still valid -
+		 * the reset would bring back a zone with valid bits into the
+		 * free pool. The pin ordering also excludes the "shadow
+		 * removed and re-created" ID race (reap and commit run on
+		 * the worker side).
+		 */
+		if (preflight &&
+		    !rtier_bitmap_pins_acquire(zmd, szone, 0, pins)) {
+			spin_unlock(&promote->lock);
+			return -EAGAIN;
+		}
+		rtier_shadow_put(promote->shadow, chunk,
+				 RTIER_SHADOW_UNMAPPED);
+		rtier_shadow_set_disk(zmd, chunk, RTIER_SHADOW_UNMAPPED);
+		if (szone) {
+			rtier_activate_zone(szone);
+			list_move_tail(&szone->link, &promote->shadow_reset);
+			promote->held--;
+		} else {
+			WARN_ON_ONCE(1);
+		}
+		promote->invals++;
+	}
+	spin_unlock(&promote->lock);
+
+	if (szone) {
+		rtier_shadow_removal_invalidate(zmd, szone, pins);
+		rtier_shadow_reset_kick(zmd);
+	}
+
+	return 0;
+}
+
+/*
+ * Per-bio access-pattern observation: the shadow hit-rate counters
+ * (cache side), the SMR hit counters (miss side), heat, and the ghost
+ * single-read promotion trigger.
+ *
+ * Called EXACTLY ONCE per bio that completed a chunk mapping: the
+ * worker calls it right after rtier_get_chunk_mapping() returned a
+ * zone; the inline fast path calls it after rtier_handle_*() returned
+ * without -EAGAIN and before rtier_put_chunk_mapping(). It must not be
+ * called from the mapping path or from a defer path - a bio handed
+ * back to the worker would otherwise be observed twice (the defer
+ * replay bug this split fixes).
+ *
+ * No map lock is required: the counters and the heat array are
+ * WRITE_ONCE (benign race), the ghost table has promote->lock, and the
+ * promote worker re-verifies the mapping under map_lock before acting
+ * on a request (a stale observation is benign, same as the lockless
+ * read path always did). The caller must hold an active reference on
+ * dzone (a mapped zone) so it cannot be reclaimed while observed.
  *
  * Cache-resident chunks only feed the shadow hit-rate observation:
  * reads/writes are counted regardless of tier_enable or the degrade
  * state (benign race) so that the "how often would a shadow have
  * helped" data exists even on a target that never enabled tiering.
- * Discards are counted by rtier_promote_cache_discard() from the
+ * Discards are counted by rtier_promote_discard_observed() from the
  * target discard path. The interpretation is
  * (writes + discards) / (reads + writes + discards) = shadow loss
  * rate over a settle window.
@@ -2442,137 +2599,37 @@ static void rtier_shadow_normalize(struct rtier_metadata *zmd, bool sync_reset)
  * non-cooling entry marks it promoting (the table entry is the queue
  * element: zero allocation) and submits the worker.
  */
-int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
-			  unsigned int chunk, enum req_op op, bool preflight,
-			  struct rtier_bitmap_pins *pins)
+void rtier_promote_bio_observe(struct rtier_metadata *zmd,
+			       struct dm_zone *dzone, unsigned int chunk,
+			       enum req_op op)
 {
 	struct rtier_promote *promote = &zmd->migrate.promote;
 	unsigned int s;
 
 	/* Only reads and writes are access-pattern signals. */
 	if (op != REQ_OP_READ && op != REQ_OP_WRITE)
-		return 0;
+		return;
 
 	if (rtier_is_cache(dzone)) {
 		/*
-		 * Cache-resident accesses heat too, so the heat
-		 * map becomes a global (SSD + SMR) access-frequency scale.
-		 * That is what lets the in-band swap veto compare "hottest
-		 * SMR" against "coldest SSD". Same gate and lock-free bump
-		 * as the SMR branch below.
+		 * Cache-resident accesses heat too, so the heat map becomes
+		 * a global (SSD + SMR) access-frequency scale. That is what
+		 * lets the in-band swap veto compare "hottest SMR" against
+		 * "coldest SSD". Same gate and lock-free bump as the SMR
+		 * branch below.
 		 */
 		if (rtier_promote_heat_eff(promote))
 			WRITE_ONCE(promote->heat[chunk],
 				   rtier_heat_bump(READ_ONCE(promote->heat[chunk])));
 
-		/*
-		 * Shadow hit-rate observation: unconditional. Writes
-		 * also kill the shadow wholesale: the SSD copy and the
-		 * SMR copy diverge at the first write, so the entry is
-		 * cleared, the bitmap invalidated synchronously (both
-		 * dirtied while the caller holds map_lock and the bio
-		 * path holds the mblk_sem read lock - the flush worker
-		 * cannot run, so both land in the next flush batch) and
-		 * the zone queued for the asynchronous reset. The pin
-		 * is taken in the same promote->lock critical section
-		 * as the lookup (lookup -> pin atomicity, P2): the
-		 * reset worker refuses the zone while it is pinned.
-		 *
-		 * Cost note: the invalidation is a whole-zone bitmap
-		 * clear executed inline in the chunk mapping path with
-		 * map_lock held, so one 4K write to a shadowed chunk
-		 * serializes all chunk mappings until its (few) bitmap
-		 * mblocks are read. Deliberate: the same-batch
-		 * durability rule (P1) forbids deferring the clear, and
-		 * a partial invalidate would leave the shadow bitmap
-		 * diverged from the authoritative copy.
-		 */
-		if (op == REQ_OP_READ) {
+		/* Shadow hit-rate observation: unconditional. */
+		if (op == REQ_OP_READ)
 			WRITE_ONCE(promote->obs_reads,
 				   READ_ONCE(promote->obs_reads) + 1);
-		} else {
+		else
 			WRITE_ONCE(promote->obs_writes,
 				   READ_ONCE(promote->obs_writes) + 1);
-			/*
-			 * The shadow must stay coherent for as long as a take
-			 * can consume it: rtier_promote_shadow_take() is
-			 * deliberately NOT gated by the switch state (the drain
-			 * window must still consume existing shadows), so this
-			 * invalidation may not be gated either. With the old
-			 * rtier_shadow_eff_local() gate, turning tier_shadow /
-			 * tier_enable to 0 left a window (the drain is lazy: up
-			 * to one scan period, 600s
-			 * by default) in which a write diverged the cache copy
-			 * from the shadow; the next reclaim demotion then took
-			 * the stale shadow (zero-writeback eviction) and the
-			 * write was lost. The SUSPEND bit is not a reason to
-			 * skip either: a demotion running before the reclaim
-			 * quiesce can still take the entry. The NULL guard is
-			 * mandatory now - the old gate covered it through the
-			 * degraded case.
-			 */
-			if (promote->shadow) {
-				unsigned int shadow_id;
-				struct dm_zone *szone = NULL;
-
-				spin_lock(&promote->lock);
-				shadow_id = rtier_shadow_get(promote->shadow,
-							     chunk);
-				if (shadow_id != RTIER_SHADOW_UNMAPPED) {
-					szone = rtier_get(zmd, shadow_id);
-					/*
-					 * P2 :
-					 * pin the shadow bitmap inside
-					 * the promote->lock critical
-					 * section, AFTER the lookup and
-					 * BEFORE any table consumption.
-					 * A pin failure must return
-					 * before any shadow state
-					 * changes (the table entry stays,
-					 * no invals, no held--): pinning
-					 * after the consumption would
-					 * let a failed pin leave the
-					 * entry cleared with the bitmap
-					 * still valid - the reset would
-					 * bring back a zone with valid
-					 * bits into the free pool. The
-					 * pin ordering also excludes the
-					 * "shadow removed and re-created"
-					 * ID race (reap and commit run on
-					 * the worker side).
-					 */
-					if (preflight &&
-					    !rtier_bitmap_pins_acquire(
-							zmd, szone, 0,
-							pins)) {
-						spin_unlock(&promote->lock);
-						return -EAGAIN;
-					}
-					rtier_shadow_put(promote->shadow,
-							 chunk,
-							 RTIER_SHADOW_UNMAPPED);
-					rtier_shadow_set_disk(zmd, chunk,
-						RTIER_SHADOW_UNMAPPED);
-					if (szone) {
-						rtier_activate_zone(szone);
-						list_move_tail(&szone->link,
-							&promote->shadow_reset);
-						promote->held--;
-					} else {
-						WARN_ON_ONCE(1);
-					}
-					promote->invals++;
-				}
-				spin_unlock(&promote->lock);
-
-				if (szone) {
-					rtier_shadow_removal_invalidate(zmd,
-								szone, pins);
-					rtier_shadow_reset_kick(zmd);
-				}
-			}
-		}
-		return 0;
+		return;
 	}
 
 	/*
@@ -2589,7 +2646,7 @@ int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
 			   READ_ONCE(promote->smr_writes) + 1);
 
 	if (promote->degraded || !rtier_tier_enable(zmd))
-		return 0;
+		return;
 
 	if (rtier_promote_heat_eff(promote)) {
 		unsigned int heat = READ_ONCE(promote->heat[chunk]);
@@ -2598,9 +2655,9 @@ int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
 	}
 
 	if (op != REQ_OP_READ)
-		return 0;
+		return;
 	if (!rtier_promote_ghost_eff(promote))
-		return 0;
+		return;
 
 	/*
 	 * Check the suspend bit under promote->lock so it is ordered with
@@ -2611,7 +2668,7 @@ int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
 	spin_lock(&promote->lock);
 	if (test_bit(RTIER_PROMOTE_SUSPEND_BIT, &promote->flags)) {
 		spin_unlock(&promote->lock);
-		return 0;
+		return;
 	}
 	s = rtier_ghost_lookup(promote->ghost, chunk);
 	if (s != RTIER_GHOST_TABLE_SIZE) {
@@ -2637,7 +2694,7 @@ int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
 					    DMRT_ORIGIN_GHOST,
 					    DMRT_REASON_QUEUED, 0);
 #endif
-			return 0;
+			return;
 		}
 		if (rtier_ghost_in_cooldown(e, jiffies)) {
 			/* cooldown: skip, no submit */
@@ -2651,7 +2708,7 @@ int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
 					    DMRT_ORIGIN_GHOST,
 					    DMRT_REASON_COOLDOWN, 0);
 #endif
-			return 0;
+			return;
 		}
 		/* Clear an expired cooldown lazily and re-trigger. */
 		if (e->cooldown_ts)
@@ -2683,11 +2740,9 @@ int rtier_promote_bio_hit(struct rtier_metadata *zmd, struct dm_zone *dzone,
 					  DMRT_REASON_GHOST, 0);
 #endif
 		mod_delayed_work(promote->wq, &promote->work, 0);
-		return 0;
+		return;
 	}
 	spin_unlock(&promote->lock);
-
-	return 0;
 }
 
 /*
@@ -2720,10 +2775,13 @@ void rtier_promote_push(struct rtier_metadata *zmd, unsigned int chunk)
 }
 
 /*
- * Cache-side discard observation and shadow bitmap partial sync hook,
- * called from the target discard path (rtier_handle_discard()) BEFORE
- * the cache bitmap invalidation. The discard count is part of the
- * unconditional shadow hit-rate observation (benign race). A discard
+ * Cache-side shadow lookup and shadow bitmap partial sync hook, called
+ * from the target discard path (rtier_handle_discard()) BEFORE the
+ * cache bitmap invalidation. The caller counts the discard in the
+ * unconditional shadow hit-rate observation with
+ * rtier_promote_discard_observed() after this function returned
+ * without -EAGAIN (a P4 pin failure defers the bio; the worker replay
+ * counts instead, so the inline attempt must not). A discard
  * does NOT kill the shadow itself - a mixed workload would lose every
  * shadow instantly - it mirrors the deleted blocks into the shadow
  * bitmap so that a later zero-writeback eviction cannot resurrect
@@ -2749,16 +2807,13 @@ struct dm_zone *rtier_promote_cache_discard(struct rtier_metadata *zmd,
 	unsigned int shadow_id;
 	struct dm_zone *szone = NULL;
 
-	WRITE_ONCE(promote->obs_discards,
-		   READ_ONCE(promote->obs_discards) + 1);
-
 	/*
 	 * Same coherence rule as the write invalidation in
-	 * rtier_promote_bio_hit(): the take is not gated by the switch
-	 * state, so the discard mirror may not be either - otherwise a
-	 * discard landing in the switch-off drain window would be
-	 * resurrected by the next zero-writeback eviction. The NULL guard
-	 * is mandatory (degraded ctr: the old gate covered it).
+	 * rtier_promote_shadow_write_invalidate(): the take is not gated
+	 * by the switch state, so the discard mirror may not be either -
+	 * otherwise a discard landing in the switch-off drain window would
+	 * be resurrected by the next zero-writeback eviction. The NULL
+	 * guard is mandatory (degraded ctr: the old gate covered it).
 	 */
 	if (!promote->shadow)
 		return NULL;
@@ -2790,6 +2845,23 @@ struct dm_zone *rtier_promote_cache_discard(struct rtier_metadata *zmd,
 	spin_unlock(&promote->lock);
 
 	return szone;
+}
+
+/*
+ * Count a cache-resident discard in the unconditional shadow hit-rate
+ * observation. Called from rtier_handle_discard() exactly once per
+ * non-deferred discard, after rtier_promote_cache_discard() returned
+ * without -EAGAIN (or when the deferred worker replay reaches the same
+ * point). A P4 preflight defer returns before this call, so the inline
+ * attempt does not count and the bio is counted exactly once.
+ * Benign-race WRITE_ONCE, like the other observation counters.
+ */
+void rtier_promote_discard_observed(struct rtier_metadata *zmd)
+{
+	struct rtier_promote *promote = &zmd->migrate.promote;
+
+	WRITE_ONCE(promote->obs_discards,
+		   READ_ONCE(promote->obs_discards) + 1);
 }
 
 /*
@@ -2920,7 +2992,8 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 				    rtier_promote_req_origin(req, is_ghost),
 				    DMRT_REASON_GATE, 0);
 #endif
-		rtier_promote_give_up(zmd, req, is_ghost, true);
+		rtier_promote_give_up(zmd, req, is_ghost, true,
+				      DMRT_REASON_GATE, true);
 		return;
 	}
 
@@ -2957,6 +3030,18 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 		spin_lock(&promote->lock);
 		promote->gave_up++;
 		spin_unlock(&promote->lock);
+#ifdef CONFIG_RTIER_TRACE
+		rtier_trace_promote_bound(zmd, req->request_id,
+					  req->trace_session_id,
+					  req->trace_generation, chunk,
+					  RTIER_PROMOTE_UNMAPPED, target_id, 0,
+					  READ_ONCE(promote->heat[chunk]), 0,
+					  req->retry_active + req->retry_eintr,
+					  DMRT_PA_GIVE_UP,
+					  rtier_promote_req_origin(req,
+								   is_ghost),
+					  DMRT_REASON_OTHER, 0);
+#endif
 		rtier_promote_finish(zmd, req, is_ghost, false);
 		return;
 	}
@@ -2964,6 +3049,11 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 		rtier_unlock_map(zmd);
 		if (rtier_is_active(dzone)) {
 			/* Step 2: active zone, bounded retry. */
+			/*
+			 * Suspend is a trace session boundary: the request
+			 * stays queued and is not terminal in this session
+			 * (docs/tracepoint.md 6.2); do not invent a GIVE_UP.
+			 */
 			if (test_bit(RTIER_PROMOTE_SUSPEND_BIT,
 				     &promote->flags))
 				return;
@@ -2978,6 +3068,7 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 				promote->gave_up++;
 				spin_unlock(&promote->lock);
 				rtier_promote_give_up(zmd, req, is_ghost,
+						      true, DMRT_REASON_ACTIVE,
 						      true);
 				return;
 			}
@@ -3010,7 +3101,8 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 		spin_lock(&promote->lock);
 		promote->gave_up++;
 		spin_unlock(&promote->lock);
-		rtier_promote_give_up(zmd, req, is_ghost, true);
+		rtier_promote_give_up(zmd, req, is_ghost, true,
+				      DMRT_REASON_RECLAIM, true);
 		return;
 	}
 
@@ -3067,7 +3159,8 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 			spin_lock(&promote->lock);
 			promote->gave_up++;
 			spin_unlock(&promote->lock);
-			rtier_promote_give_up(zmd, req, is_ghost, true);
+			rtier_promote_give_up(zmd, req, is_ghost, true,
+					      DMRT_REASON_OTHER, true);
 			goto out_unlock;
 		}
 		/* seq_data shape: merge into the cache buffer zone. */
@@ -3088,7 +3181,8 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 			spin_lock(&promote->lock);
 			promote->alloc_fail++;
 			spin_unlock(&promote->lock);
-			rtier_promote_give_up(zmd, req, is_ghost, true);
+			rtier_promote_give_up(zmd, req, is_ghost, true,
+					      DMRT_REASON_OTHER, true);
 			goto out_unlock;
 		}
 		spin_lock(&promote->lock);
@@ -3105,7 +3199,8 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 			promote->gave_up++;
 			spin_unlock(&promote->lock);
 			rtier_unlock_map(zmd);
-			rtier_promote_give_up(zmd, req, is_ghost, true);
+			rtier_promote_give_up(zmd, req, is_ghost, true,
+					      DMRT_REASON_OTHER, true);
 			goto out_unlock;
 		}
 	}
@@ -3313,7 +3408,9 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 		if (test_bit(RTIER_PROMOTE_SUSPEND_BIT, &promote->flags)) {
 			/* Suspended: leave the request queued, resume
 			 * picks it up (the round-end check prevents the
-			 * re-arm). */
+			 * re-arm). No terminal trace record in this
+			 * session: suspend is a trace session boundary
+			 * (docs/tracepoint.md 6.2). */
 			rtier_lock_map(zmd);
 			rtier_unlock_zone_reclaim(dzone);
 			rtier_unlock_map(zmd);
@@ -3322,16 +3419,28 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 		spin_lock(&promote->lock);
 		if (req->retry_eintr >= RTIER_GHOST_EINTR_RETRIES) {
 			/* Exhausted: cooldown (ghost) / drop (cand). */
+#ifdef CONFIG_RTIER_TRACE
+			u64 rid = req->request_id;
+			u64 sid = req->trace_session_id;
+			u64 gen = req->trace_generation;
+			u16 retry = req->retry_active + req->retry_eintr;
+			u8 origin = rtier_promote_req_origin(req, is_ghost);
+#endif
 			promote->cooldowns++;
 			target_id = req->target;
 			if (is_ghost) {
 				struct rtier_ghost_entry *e =
 					(struct rtier_ghost_entry *)req;
 
-				e->cooldown_ts = now +
-					(unsigned long)(migrate_debug_ghost_cooldown_secs ?
-						migrate_debug_ghost_cooldown_secs :
-						RTIER_GHOST_COOLDOWN_SECS) * HZ;
+				/*
+				 * Use the current time, not the worker-entry
+				 * `now`: the copy that just failed -EINTR may
+				 * have taken longer than the cooldown window,
+				 * which would make the deadline already expired
+				 * and defeat the anti-duplicate cooldown.
+				 */
+				e->cooldown_ts =
+					rtier_promote_ghost_cooldown_until(jiffies);
 				e->flags = 0;
 				e->req.retry_active = 0;
 				e->req.retry_eintr = 0;
@@ -3351,6 +3460,17 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 				req->copy_weight = 0;
 			}
 			spin_unlock(&promote->lock);
+#ifdef CONFIG_RTIER_TRACE
+			/* Every STARTed request needs a terminal record:
+			 * the cooldown/drop path is not allowed to leave
+			 * the trace with only the trailing ABORT (or
+			 * RETRY) and no outcome. */
+			rtier_trace_promote_bound(zmd, rid, sid, gen,
+				chunk, RTIER_PROMOTE_UNMAPPED, target_id, 0,
+				READ_ONCE(promote->heat[chunk]), 0, retry,
+				DMRT_PA_GIVE_UP, origin,
+				DMRT_REASON_EINTR, 0);
+#endif
 			/* Give the resident target back (map_lock). */
 			rtier_promote_free_target_id(zmd, target_id);
 			rtier_lock_map(zmd);
@@ -3395,7 +3515,8 @@ static void rtier_promote_do_request(struct rtier_metadata *zmd,
 	spin_unlock(&promote->lock);
 	DMERR_LIMIT("(%s): Chunk %u promotion failed, err %d",
 		    rtier_metadata_label(zmd), chunk, ret);
-	rtier_promote_give_up(zmd, req, is_ghost, true);
+	rtier_promote_give_up(zmd, req, is_ghost, true,
+			      DMRT_REASON_OTHER, true);
 	rtier_lock_map(zmd);
 	rtier_unlock_zone_reclaim(dzone);
 	rtier_unlock_map(zmd);
@@ -3479,7 +3600,7 @@ void rtier_promote_ctr(struct rtier_metadata *zmd)
 	memset(promote->shadow, 0xff,
 	       rtier_nr_chunks(zmd) * sizeof(unsigned int));
 
-	promote->heat = kvcalloc(rtier_nr_chunks(zmd), sizeof(u8),
+	promote->heat = kvcalloc(rtier_nr_chunks(zmd), sizeof(u16),
 				 GFP_KERNEL);
 	if (!promote->heat) {
 		promote->degraded = true;
@@ -3614,6 +3735,13 @@ void rtier_promote_dtr(struct rtier_metadata *zmd, bool reset_durable)
 		return;
 
 	rtier_promote_quiesce(promote);
+
+	/*
+	 * Requests still queued here are dropped without a per-request
+	 * GIVE_UP record; dtr/target removal is a trace session boundary
+	 * (docs/tracepoint.md 6.2). The trace teardown happens after this
+	 * in the target destructor.
+	 */
 
 	/* Drain the reset queue (see the comment above). */
 	while ((zone = list_first_entry_or_null(&promote->shadow_reset,

@@ -33,39 +33,76 @@
 #define RTIER_TIER_PROMOTE_QUEUE_MAX	16
 
 /*
- * Per-chunk heat observability snapshot: a bounded status
- * representation of the in-memory heat map. The histogram buckets the
- * u8 heat (0..255) into RTIER_HEAT_HIST_BUCKETS equal-width buckets and
- * heat_top keeps the RTIER_HEAT_TOP_MAX hottest chunks (min-element
- * replacement, threshold >0 to observe the global cold/hot distribution
- * rather than only promotion candidates). The kernel accumulates both in
- * the aging scan's lock-free pass; the userspace parses the fixed token
- * counts from the status string.
+ * Per-chunk heat is u16 (0..RTIER_HEAT_MAX). The observability snapshot
+ * heat-hist uses RTIER_HEAT_HIST_BUCKETS power-law buckets over that
+ * range (m=0.3):
+ *
+ *   n_k = (1 + (65536^0.3 - 1) * k / 63)^(1/0.3),  k = 0..63
+ *
+ * Bucket 0 holds heat 0; bucket k (1..63) is
+ * [ceil(n_(k-1)), ceil(n_k)-1] clamped to 65535. The integer lower
+ * bounds are the table inside rtier_heat_hist_bucket(). heat_top keeps
+ * the RTIER_HEAT_TOP_MAX hottest chunks (min-element replacement,
+ * threshold >0 to observe the global cold/hot distribution rather than
+ * only promotion candidates). The kernel accumulates both in the aging
+ * scan's lock-free pass; the userspace parses the fixed token counts
+ * from the status string.
  */
-#define RTIER_HEAT_HIST_BUCKETS		32
-#define RTIER_HEAT_HIST_BUCKET_SHIFT	3	/* bucket width 8 */
+#define RTIER_HEAT_MAX			65535U
+#define RTIER_HEAT_HIST_BUCKETS		64
 #define RTIER_HEAT_TOP_MAX		16
 
-/* Bucket index for a heat value (saturates at the last bucket). */
+/*
+ * Bucket upper search: heat == 0 -> bucket 0; otherwise the bucket is
+ * the index of the first lower bound strictly greater than heat, which
+ * is exactly the power-law interval above.
+ */
 static inline unsigned int rtier_heat_hist_bucket(unsigned int heat)
 {
-	unsigned int b = heat >> RTIER_HEAT_HIST_BUCKET_SHIFT;
+	static const unsigned int bounds[RTIER_HEAT_HIST_BUCKETS] = {
+	1, 4, 8, 16, 28, 45, 69, 101,
+	141, 192, 254, 329, 419, 524, 647, 788,
+	950, 1134, 1341, 1574, 1833, 2121, 2439, 2789,
+	3173, 3593, 4050, 4546, 5083, 5663, 6288, 6960,
+	7680, 8451, 9274, 10153, 11087, 12081, 13135, 14252,
+	15434, 16682, 18000, 19389, 20851, 22389, 24004, 25700,
+	27477, 29339, 31287, 33324, 35452, 37674, 39991, 42406,
+	44922, 47540, 50263, 53093, 56034, 59086, 62253, 65536
+	};
+	unsigned int lo = 0, hi = RTIER_HEAT_HIST_BUCKETS - 1;
 
-	return b < RTIER_HEAT_HIST_BUCKETS ? b : RTIER_HEAT_HIST_BUCKETS - 1;
+	if (!heat)
+		return 0;
+	while (lo < hi) {
+		unsigned int mid = (lo + hi) / 2;
+
+		if (heat < bounds[mid])
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return lo;
 }
 
-/* One top-K staging slot. */
+/*
+ * One top-K staging slot. In the scan candidate queue heat is the aged
+ * value used for ranking/swap, while pre_heat is the pre-age value used
+ * by trace events. In the observability top[] snapshot both fields hold
+ * the pre-age value (pre_heat == heat).
+ */
 struct rtier_heat_topk {
 	unsigned int		chunk;
 	unsigned int		heat;
+	unsigned int		pre_heat;
 };
 
 /*
- * Saturated heat increment: u8 heat saturates at 255, never wraps.
+ * Saturated heat increment: u16 heat saturates at RTIER_HEAT_MAX, never
+ * wraps.
  */
 static inline unsigned int rtier_heat_bump(unsigned int heat)
 {
-	return heat >= 255 ? 255 : heat + 1;
+	return heat >= RTIER_HEAT_MAX ? RTIER_HEAT_MAX : heat + 1;
 }
 
 /*
@@ -92,10 +129,16 @@ static inline bool rtier_heat_above_min(unsigned int heat, unsigned int min)
  * order and later candidates replace the current minimum in place, so a
  * caller's reverse traversal is a stable, reproducible order, not a
  * strict hottest-first order.
+ *
+ * heat is the value compared for admission/replacement (and later used
+ * for swap); pre_heat is carried only for trace events and is never
+ * compared here.
  */
-static inline bool rtier_heat_topk_add(struct rtier_heat_topk *cands,
-				       unsigned int max,
-				       unsigned int chunk, unsigned int heat)
+static inline bool rtier_heat_topk_add_full(struct rtier_heat_topk *cands,
+					    unsigned int max,
+					    unsigned int chunk,
+					    unsigned int heat,
+					    unsigned int pre_heat)
 {
 	unsigned int i, min_i = RTIER_PROMOTE_UNMAPPED;
 	unsigned int min_heat = 0;
@@ -107,6 +150,7 @@ static inline bool rtier_heat_topk_add(struct rtier_heat_topk *cands,
 		if (cands[i].chunk == RTIER_PROMOTE_UNMAPPED) {
 			cands[i].chunk = chunk;
 			cands[i].heat = heat;
+			cands[i].pre_heat = pre_heat;
 			return true;
 		}
 		if (min_i == RTIER_PROMOTE_UNMAPPED || cands[i].heat < min_heat) {
@@ -120,8 +164,17 @@ static inline bool rtier_heat_topk_add(struct rtier_heat_topk *cands,
 
 	cands[min_i].chunk = chunk;
 	cands[min_i].heat = heat;
+	cands[min_i].pre_heat = pre_heat;
 
 	return true;
+}
+
+/* Observability wrapper: heat and pre_heat are both the pre-age value. */
+static inline bool rtier_heat_topk_add(struct rtier_heat_topk *cands,
+				       unsigned int max,
+				       unsigned int chunk, unsigned int heat)
+{
+	return rtier_heat_topk_add_full(cands, max, chunk, heat, heat);
 }
 
 /*

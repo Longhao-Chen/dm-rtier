@@ -24,6 +24,8 @@
 #include <stdbool.h>
 #endif
 
+#include "dm-rtier-tier-heat.h"
+
 /*
  * Net migration direction for one decision round.
  */
@@ -105,14 +107,14 @@ static inline bool rtier_migrate_emergency(unsigned int free_pct,
 }
 
 /*
- * Swap heat-margin normalization: clamp to [0, 255]. heat is u8
- * (0..255), so a margin of 255 makes hot - victim > margin always
- * false - setting 255 effectively disables the swap (no separate
- * switch needed).
+ * Swap heat-margin normalization: clamp to [0, RTIER_HEAT_MAX] (heat is
+ * u16), so a margin of RTIER_HEAT_MAX makes hot - victim > margin always
+ * false - setting it effectively disables the swap (no separate switch
+ * needed).
  */
 static inline unsigned int rtier_migrate_swap_margin_norm(unsigned int v)
 {
-	return v > 255 ? 255 : v;
+	return v > RTIER_HEAT_MAX ? RTIER_HEAT_MAX : v;
 }
 
 /*

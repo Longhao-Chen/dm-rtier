@@ -1533,9 +1533,11 @@ static const char *reason_name(unsigned int r)
 }
 
 /*
- * The promote/reclaim terminal status is a (negative) errno; render the
- * common ones as names and keep the number for anything else so a new
- * error path is never hidden by the mapping.
+ * The promote/reclaim status is a (negative) errno for copy/attempt
+ * outcomes; render the common ones as names and keep the number for
+ * anything else so a new error path is never hidden by the mapping.
+ * Decision actions (notably ENQUEUE_FAIL) carry status 0 and put their
+ * reject class in the reason field instead.
  */
 static void errno_str(int err, char *buf, size_t len)
 {

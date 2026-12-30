@@ -346,7 +346,14 @@ chunk 无挂起 work 时，READ/WRITE/DISCARD/WRITE_ZEROES bio 在提交者上�
 
 `reclaim_cache_free_hwm` 门判定算术在共享头 `dm-rtier-reclaim-hwm.h`（内核 +
 tests/unit 同一份代码）。reclaim work 尾部 requeue 走心跳（per-target
-`reclaim_heartbeat`，默认 10 秒）而非无条件 delay-0 重排，禁热旋。
+`reclaim_heartbeat`，默认 10 秒）而非无条件 delay-0 重排，禁热旋；-EINTR
+（reclaim 的 progress 恒 NULL，TERMINATE 打断没有进度）用短延迟
+`RTIER_RECLAIM_EINTR_DELAY`（HZ/20）让 waiter 完成交接，并计入
+`err_streak`，达到上限后回落心跳；成功 pass（`ret == 0`）必须在
+`!rtier_should_reclaim()` 早退之前清零 `err_streak`（`-EBUSY` 不清）。worker
+自身的尾部排程用 `queue_delayed_work()`，避免覆盖并发的 delay-0 紧急请求；
+`rtier_schedule_reclaim()` / `rtier_reclaim_force_one()` 仍用
+`mod_delayed_work(..., 0)`。
 
 ---
 
@@ -357,9 +364,9 @@ tests/unit 同一份代码）。reclaim work 尾部 requeue 走心跳（per-targ
 
 ### 7.1 heat（批量方向）+ ghost（即时方向）
 
-- **heat**：per-chunk u8 热度数组，**永不清零**（跨迁移存活；清零 = bug）。SMR
+- **heat**：per-chunk u16 热度数组，**永不清零**（跨迁移存活；清零 = bug）。SMR
   常驻 chunk 的**读与写都加热**（已映射 SMR chunk 的写不产生 cache 映射，bzone
-  缓冲 + reclaim_buf 整区复制恰是高代价模式）。u8 饱和自增、老化 pass 折半。数组
+  缓冲 + reclaim_buf 整区复制恰是高代价模式）。u16 饱和自增、老化 pass 折半。数组
   **无锁遍历**（`READ_ONCE`/`WRITE_ONCE`、benign race），不得持 spinlock 或 map_lock
   走全数组；status 的 heat-sum 读老化 pass 快照，不得扫 heat[]。kvzalloc 配 kvfree。
 - **ghost**：512 槽开放寻址表（探测窗 8 槽、`RTIER_GHOST_PROBE_LIMIT`）只记「最近
@@ -377,12 +384,15 @@ tests/unit 同一份代码）。reclaim work 尾部 requeue 走心跳（per-targ
 
 提升复制状态**必须自有 ctx**（`&zrc->copy_ctx` 传提升 = 双等待者同位误唤醒 = 数据
 在飞即判有效的 P0 损坏）。复制进度走独立 `sector_t *progress` 参数（NULL = 从 0 开始
-不回报，reclaim 三调用点恒传 NULL）。**-EINTR 是设计内行为不是错误**（并发读置
-TERMINATE），必走**续传重试**：续传前复验源 wp_block/weight（快照存 copy_wp/
-copy_weight），变则整体重来；**retry 双计数**（active 100 / eintr 3 各自独立）；
-耗尽置 10s 冷却限频。非 -EINTR 错误放弃不重试。**不得写「热图兜底」**——热图与
-ghost 同一套复制流程、同一 TERMINATE 抢占（持续高压读的 chunk 延迟到读压消退，
-语义可接受）。
+不回报，reclaim 三调用点恒传 NULL；因此 reclaim 的 -EINTR 只来自 TERMINATE，没有
+可续传进度，走 reclaim work 尾部短延迟 + err_streak 回落，不按提升切片处理）。
+**-EINTR 是设计内行为不是错误**（并发读置 TERMINATE），提升必走**续传重试**：续传前
+复验源 wp_block/weight（快照存 copy_wp/copy_weight），变则整体重来；**retry 双计数**
+（active 100 / eintr 3 各自独立）；耗尽置 10s 冷却限频；任一 ghost abandon/
+give-up（含 gate reject）也在 `promote->lock` 内原子置 cooldown，读路径按
+`ghost-hit-cooldown` 跳过，避免每次读都重新分配 request_id。非 -EINTR 错误放弃
+不重试。**不得写「热图兜底」**——热图与 ghost 同一套复制流程、同一 TERMINATE 抢占
+（持续高压读的 chunk 延迟到读压消退，语义可接受）。
 
 ### 7.4 work 形态与退避
 
@@ -431,7 +441,7 @@ reclaim（SSD→SMR 逐冷）与 promote（SMR→SSD 提热）的**决策层**�
   (hot, victim)` **严格 `hot > victim`** 才放行——相等即否决（防「热度持平仍反复 swap」
   乒乓），否决计数进 `migrate->vetoed`。这是**尽力而为/欠否决**语义（peek 与决策间无
   锁窗口、受害可能已被并发搬走/重分配）；判定只取 peek 受害热度、不扫全数组。
-- **cache 命中加热**：`rtier_promote_bio_hit()` 的 cache 命中分支做
+- **cache 命中加热**：`rtier_promote_bio_observe()` 的 cache 命中分支做
   `rtier_heat_bump()`——读命中的热 chunk 才可能成为 batch 候选；SMR 常驻读/写加热规则
   不变（7.1）。**batch 冷却防抖**：batch 提升里 cooldown 期内同一 chunk 不得再次进入
   复制（`RTIER_MIGRATE_IN_COOLDOWN` 输出参数）。

@@ -307,6 +307,12 @@ SUM_AFTER=$(sha256sum "$SCRATCH_DIR/shadow-read.bin" | awk '{print $1}')
 assert_eq "the payload survives the zero-writeback eviction" \
 	"$SUM_BEFORE" "$SUM_AFTER"
 
+# The hwm-0 readback above read the SMR chunk while its ghost entry was
+# armed; the resulting promotion attempts were gate-rejected, which arms
+# the ghost cooldown (default 10 s). Wait it out before the trigger read
+# of the second cycle, or that read would be skipped by the cooldown.
+sleep 11
+
 # Second promote+evict cycle: zero SMR writes means the seq-zone
 # weight sum is unchanged end to end. The sum is taken from the dump
 # §5 zone table (independent of the live accounting). Guard: at least

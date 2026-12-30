@@ -599,9 +599,11 @@ static int rtier_handle_discard(struct rtier_target *rtier, struct dm_zone *zone
 		(unsigned long long)chunk_block, nr_blocks);
 
 	/*
-	 * Shadow observation for cache-resident chunks, before the
-	 * cache bitmap invalidation: pins the chunk's shadow (lookup
-	 * -> pin atomic inside). A discard does NOT kill the shadow
+	 * Shadow hit-rate observation for cache-resident chunks, before
+	 * the cache bitmap invalidation: counts the discard exactly once
+	 * (a P4 defer below returns before the count; the worker replay
+	 * counts) and pins the chunk's shadow (lookup -> pin atomic
+	 * inside). A discard does NOT kill the shadow
 	 * (a mixed workload would lose every shadow instantly); the
 	 * deleted blocks are mirrored into the shadow bitmap instead
 	 * so that a later zero-writeback eviction cannot resurrect
@@ -626,6 +628,12 @@ static int rtier_handle_discard(struct rtier_target *rtier, struct dm_zone *zone
 			ret = PTR_ERR(szone);
 			goto out;
 		}
+		/*
+		 * Exactly one discard observation: a P4 preflight defer
+		 * returned above (the worker replay counts), while an
+		 * inline success and the worker path count here.
+		 */
+		rtier_promote_discard_observed(zmd);
 		if (szone)
 			rtier_lock_flush(zmd);
 	}
@@ -706,6 +714,13 @@ static void rtier_handle_bio(struct rtier_target *rtier, struct dm_chunk_work *c
 	if (zone) {
 		rtier_activate_zone(zone);
 		bioctx->zone = zone;
+		/*
+		 * One observation per bio: the mapping path no longer
+		 * observes, so a bio deferred to this worker cannot be
+		 * counted on the inline attempt and again here.
+		 */
+		rtier_promote_bio_observe(zmd, zone, zone->chunk,
+					  bio_op(bio));
 	}
 
 	switch (bio_op(bio)) {
@@ -899,6 +914,14 @@ static enum rtier_inline_result rtier_handle_bio_fastpath(struct rtier_target *r
 			rtier_bitmap_pins_release(zmd, &pins);
 			goto defer_unwind_late;
 		}
+
+		/*
+		 * Exactly one observation per bio, after all inline defer
+		 * decisions and before the mapping is put. The chunk comes
+		 * from the dzone: rtier_handle_*() has advanced the bio
+		 * iter, so rtier_bio_chunk() would be wrong here.
+		 */
+		rtier_promote_bio_observe(zmd, zone, zone->chunk, op);
 
 		rtier_bitmap_pins_release(zmd, &pins);
 		rtier_put_chunk_mapping(zmd, zone);
@@ -2440,10 +2463,10 @@ static void rtier_status(struct dm_target *ti, status_type_t type,
 				 * degraded and ignore it.
 				 */
 				struct rtier_promote_status ps;
+				unsigned int h;
 
 				rtier_promote_status(rtier->metadata, &ps);
 				if (ps.emitted) {
-					unsigned int h;
 
 					DMEMIT(" promote scans %llu moved %llu"
 					       " ghost %llu submits %llu"

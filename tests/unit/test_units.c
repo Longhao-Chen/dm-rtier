@@ -36,7 +36,11 @@
 #include "dm-rtier-meta-gen.h"
 #include "dm-rtier-trace.h"
 
-
+/* Two repetitions of the same 32 counts: a synthetic 64-value
+ * heat-hist (the parser only cares about the count). */
+#define HEAT_HIST_32 " 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 " \
+		     "17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32"
+#define HEAT_HIST_64 HEAT_HIST_32 HEAT_HIST_32
 
 static int tests_run;
 static int tests_failed;
@@ -851,11 +855,11 @@ static void test_migrate_dir(void)
 	      !rtier_migrate_swap_worth(50, 10, 40));
 	CHECK("swap worth margin 41: diff 40 is not worth",
 	      !rtier_migrate_swap_worth(50, 10, 41));
-	CHECK("swap worth margin 255: never worth (disables swap)",
-	      !rtier_migrate_swap_worth(255, 0, 255));
-	CHECK("swap margin norm clamps above 255",
-	      rtier_migrate_swap_margin_norm(300) == 255);
-	CHECK("swap margin norm passes through 0..255",
+	CHECK("swap worth margin 65535: never worth (disables swap)",
+	      !rtier_migrate_swap_worth(65535, 0, 65535));
+	CHECK("swap margin norm clamps above 65535",
+	      rtier_migrate_swap_margin_norm(70000) == 65535);
+	CHECK("swap margin norm passes through 0..65535",
 	      rtier_migrate_swap_margin_norm(42) == 42);
 }
 
@@ -1085,14 +1089,13 @@ static void test_status_promote_parse(void)
 		  "ghost-drops 5 drained 6 gated-scan 7 suspended yes "
 		  "batch-enq-fail 11 ghost-hit-promoting 12 "
 		  "ghost-hit-cooldown 13 "
-		  "heat-hist 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 "
-		  "17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 "
+		  "heat-hist" HEAT_HIST_64 " "
 		  "heat-top 3:99 shadow-obs reads 0 writes 0 discards 0");
 	rc = dmr_status_parse_promote(&save, &tok, &p);
 	CHECK("observability+heat promote parses", rc == 0);
 	CHECK("heat extension follows observability extension",
 	      p.heat_ext_seen == true);
-	CHECK_U64("chained heat-hist[31]", 32, p.heat_hist[31]);
+	CHECK_U64("chained heat-hist[63]", 32, p.heat_hist[63]);
 	CHECK("chained hand-back is shadow-obs", tok &&
 	      strcmp(tok, "shadow-obs") == 0);
 
@@ -1117,21 +1120,20 @@ static void test_status_promote_parse(void)
 	rc = dmr_status_parse_promote(&save, &tok, &p);
 	CHECK("unknown observability label fails", rc == -1);
 
-	/* Heat extension: heat-hist (32 values) + heat-top pairs,
+	/* Heat extension: heat-hist (64 values) + heat-top pairs,
 	 * followed by the shadow-obs segment (hand-back). */
 	PROMO_SEG("promote scans 1 moved 2 ghost 3 submits 4 retries 5 "
 		  "aborts 6 cooldowns 7 gated 8 alloc_fail 9 heat-sum 10 "
 		  "eff-ghost on eff-heat off eff-gate open degraded no "
 		  "queued 1 resident 2 gave-up 3 promote-err 4 "
 		  "ghost-drops 5 drained 6 gated-scan 7 suspended yes "
-		  "heat-hist 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 "
-		  "17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 "
+		  "heat-hist" HEAT_HIST_64 " "
 		  "heat-top 3:99 7:55 shadow-obs reads 0 writes 0 discards 0");
 	rc = dmr_status_parse_promote(&save, &tok, &p);
 	CHECK("heat-extension promote parses", rc == 0);
 	CHECK("heat extension seen flag", p.heat_ext_seen == true);
 	CHECK_U64("heat-hist[0]", 1, p.heat_hist[0]);
-	CHECK_U64("heat-hist[31]", 32, p.heat_hist[31]);
+	CHECK_U64("heat-hist[63]", 32, p.heat_hist[63]);
 	CHECK_U64("heat-top count", 2, p.heat_top_nr);
 	CHECK_U64("heat-top[0] chunk", 3, p.heat_top[0].chunk);
 	CHECK_U64("heat-top[0] heat", 99, p.heat_top[0].heat);
@@ -1148,8 +1150,7 @@ static void test_status_promote_parse(void)
 		  "eff-ghost on eff-heat off eff-gate open degraded no "
 		  "queued 1 resident 2 gave-up 3 promote-err 4 "
 		  "ghost-drops 5 drained 6 gated-scan 7 suspended yes "
-		  "heat-hist 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 "
-		  "17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 "
+		  "heat-hist" HEAT_HIST_64 " "
 		  "heat-top 0:1 1:2 2:3 3:4 4:5 5:6 6:7 7:8 "
 		  "8:9 9:10 10:11 11:12 12:13 13:14 14:15 15:16 "
 		  "shadow-obs reads 0 writes 0 discards 0");
@@ -2639,21 +2640,91 @@ static void test_tier_heat(void)
 
 	printf("promotion heat map arithmetic\n");
 
-	/* Saturated bump: 255 never wraps. */
+	/* Saturated bump: u16 heat saturates at 65535, never wraps. */
 	CHECK_U64("heat 0 bumps to 1", 1, rtier_heat_bump(0));
 	CHECK_U64("heat 254 bumps to 255", 255, rtier_heat_bump(254));
-	CHECK_U64("heat 255 saturates", 255, rtier_heat_bump(255));
+	CHECK_U64("heat 255 bumps to 256", 256, rtier_heat_bump(255));
+	CHECK_U64("heat 65534 bumps to 65535", 65535, rtier_heat_bump(65534));
+	CHECK_U64("heat 65535 saturates", 65535, rtier_heat_bump(65535));
 
-	/* Aging halves. */
+	/* Aging halves; candidate thresholding uses the pre-age heat
+	 * (max 65535) while the queue/swap keeps the aged value. */
 	CHECK_U64("heat 255 ages to 127", 127, rtier_heat_age(255));
+	CHECK_U64("heat 65535 ages to 32767", 32767, rtier_heat_age(65535));
 	CHECK_U64("heat 1 ages to 0", 0, rtier_heat_age(1));
+	CHECK("threshold 65535 passes the maximum pre-age heat",
+	      rtier_heat_above_min(65535, 65535));
+	CHECK("threshold 65536 rejects the maximum pre-age heat",
+	      !rtier_heat_above_min(65535, 65536));
 
-	/* Heat histogram bucket indexing (width 8, saturating). */
+	/* Heat histogram bucket indexing: 64 power-law buckets (m=0.3)
+	 * over 0..65535. */
 	CHECK_U64("hist bucket 0 is 0", 0, rtier_heat_hist_bucket(0));
-	CHECK_U64("hist bucket 7 is 0", 0, rtier_heat_hist_bucket(7));
-	CHECK_U64("hist bucket 8 is 1", 1, rtier_heat_hist_bucket(8));
-	CHECK_U64("hist bucket 255 saturates to 31", 31,
-		  rtier_heat_hist_bucket(255));
+	CHECK_U64("hist bucket 1 is 1", 1, rtier_heat_hist_bucket(1));
+	CHECK_U64("hist bucket 3 is 1", 1, rtier_heat_hist_bucket(3));
+	CHECK_U64("hist bucket 4 is 2", 2, rtier_heat_hist_bucket(4));
+	CHECK_U64("hist bucket 7 is 2", 2, rtier_heat_hist_bucket(7));
+	CHECK_U64("hist bucket 8 is 3", 3, rtier_heat_hist_bucket(8));
+	CHECK_U64("hist bucket 16 is 4", 4, rtier_heat_hist_bucket(16));
+	CHECK_U64("hist bucket 27 is 4", 4, rtier_heat_hist_bucket(27));
+	CHECK_U64("hist bucket 28 is 5", 5, rtier_heat_hist_bucket(28));
+	CHECK_U64("hist bucket 65535 is 63", 63,
+		  rtier_heat_hist_bucket(65535));
+
+	/* Display row ranges must be derived from the bucket function,
+	 * not just self-consistent with their own hardcoded copy: scan
+	 * the whole heat domain and compare each row's first/last heat
+	 * with dmr_heat_hist_row_range(). */
+	{
+		bool rows_ok = true;
+
+		for (i = 0; i < 8; i++) {
+			unsigned int lo, hi, h;
+			unsigned int first = 0, last = 0;
+			bool seen = false;
+
+			dmr_heat_hist_row_range(i, &lo, &hi);
+			for (h = 0; h <= 65535; h++) {
+				if (rtier_heat_hist_bucket(h) / 8 != i)
+					continue;
+				if (!seen) {
+					first = h;
+					seen = true;
+				}
+				last = h;
+			}
+			if (!seen || lo != first || hi != last)
+				rows_ok = false;
+		}
+		CHECK("all 8 heat-histogram row ranges match the bucket function",
+		      rows_ok);
+	}
+
+	/* Top-K slot carries the pre-age heat for the trace events. */
+	{
+		memset(topk, 0xff, sizeof(topk));
+		CHECK("topk full add stores pre-age heat",
+		      rtier_heat_topk_add_full(topk, 4, 1, 5, 9));
+		CHECK_U64("topk full pre-age heat", 9, topk[0].pre_heat);
+	}
+
+	/* The replacement branch of add_full must also refresh pre_heat.
+	 * Fill a K=2 table and replace its minimum with a hotter chunk
+	 * whose aged/pre-age values differ, so removing the replacement
+	 * assignment cannot pass. */
+	{
+		memset(topk, 0xff, sizeof(topk));
+		CHECK("topk full fills slot a",
+		      rtier_heat_topk_add_full(topk, 2, 10, 100, 101));
+		CHECK("topk full fills slot b",
+		      rtier_heat_topk_add_full(topk, 2, 20, 200, 201));
+		CHECK("topk full replaces the minimum",
+		      rtier_heat_topk_add_full(topk, 2, 30, 300, 301));
+		CHECK_U64("replaced slot chunk", 30, topk[0].chunk);
+		CHECK_U64("replaced slot aged heat", 300, topk[0].heat);
+		CHECK_U64("replaced slot pre-age heat", 301, topk[0].pre_heat);
+		CHECK_U64("kept slot pre-age heat", 201, topk[1].pre_heat);
+	}
 
 	/* Top-K with min-element replacement. */
 	memset(topk, 0xff, sizeof(topk));

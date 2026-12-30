@@ -117,8 +117,13 @@ wait_free "$DM" 6 || fail "migrate the chunk"
 read_chunk4k "$DM" "$C2"
 assert_true "the reclaim gate off cross check refuses promotion" \
 	wait_promo "$DM" gated 1
+assert_true "the gate refusal arms the ghost cooldown" \
+	wait_promo "$DM" cooldowns 1
 assert_eq "no promotion while the reclaim gate is off" "0" \
 	"$(promote_field "$DM" moved)"
+# The gate refusal armed the ghost cooldown (1 s in this suite); wait for
+# it to expire before the trigger read.
+sleep 2
 set_target_param "$DM" reclaim_cache_free_hwm 60
 read_chunk4k "$DM" "$C2"
 assert_true "the promotion resumes with the gate restored" \
@@ -359,14 +364,17 @@ sleep 1
 read_chunk4k "$DM20" "$C2"
 assert_true "the failed copy is counted (promote-err)" \
 	wait_promo "$DM20" promote-err 1
+assert_true "the failed copy arms the ghost cooldown" \
+	wait_promo "$DM20" cooldowns 1
 assert_eq "the failed copy promotes nothing" "0" \
 	"$(promote_field "$DM20" moved)"
 
-# Disarm: the ghost entry survived the error, the same read
-# re-triggers and completes the promotion.
+# Disarm: the ghost entry survived the error. The give-up armed the
+# ghost cooldown (1 s in this suite via promotion_setup); let it expire,
+# then the same read re-triggers and completes the promotion.
 echo "0 $LSZ20 flakey $ZDEV20 0 1 0" | dmsetup reload "$SMRFLK20"
 dmsetup resume "$SMRFLK20"
-sleep 1
+sleep 2
 read_chunk4k "$DM20" "$C2"
 assert_true "the promotion completes after the error clears" \
 	wait_promo "$DM20" moved 1

@@ -202,13 +202,19 @@ start_pair() {
 # the SMR (the gate must already be pinned to 0), and wait until the
 # free cache count is back to the layout maximum.
 # _demote_chunk <chunk> [payload-file] [aged]
-# Write + read back a payload chunk, then reclaim it to the SMR. With
-# "aged" (third arg non-empty) a heat-aging settle (11 s = 5 halvings at
-# the 2 s scan period) precedes the reclaim so the freshly-written heat
-# (255, max write heating) drops below heat_min 8 before the batch
-# scan can re-promote a just-demoted chunk. Without "aged" the reclaim is
-# event-driven (wait_free polls) - the heat-0 (ghost) sections do not
-# need the aging and skip the settle.
+# Write + read back a payload chunk, then reclaim it to the SMR. The
+# payload write and readback are O_DIRECT: a buffered 64 MiB write is
+# written back as 4K bios and a buffered readback can merge/readahead
+# into an unpredictable bio count (thousands of heat bumps, which the u16
+# heat keeps far above heat_min for many aging periods); 1 MiB O_DIRECT
+# I/O keeps the fixture heat small and deterministic enough for the
+# settle below. With "aged"
+# (third arg non-empty) a heat-aging settle (11 s = 5 halvings at the
+# 2 s scan period) precedes the reclaim so the freshly-written heat
+# drops below the (pre-age) heat_min 16 before the batch scan can re-promote a
+# just-demoted chunk. Without "aged" the reclaim is event-driven
+# (wait_free polls) - the heat-0 (ghost) sections do not need the aging
+# and skip the settle.
 _demote_chunk() {
 	local chunk="$1" payload="${2:-}" aged="${3:-}" mb
 
@@ -216,14 +222,14 @@ _demote_chunk() {
 
 	if [ -n "$payload" ]; then
 		dd if="$payload" of="/dev/mapper/$DM" bs=1M count=64 \
-			seek="$mb" conv=fsync status=none || return 1
+			seek="$mb" oflag=direct conv=fsync status=none || return 1
 		dd if="/dev/mapper/$DM" of=/dev/null bs=1M count=64 skip="$mb" \
-			status=none || return 1
+			iflag=direct status=none || return 1
 	else
 		dd if=/dev/zero of="/dev/mapper/$DM" bs=1M count=64 \
-			seek="$mb" conv=fsync status=none || return 1
+			seek="$mb" oflag=direct conv=fsync status=none || return 1
 		dd if="/dev/mapper/$DM" of=/dev/null bs=1M count=64 skip="$mb" \
-			status=none || return 1
+			iflag=direct status=none || return 1
 	fi
 	[ -n "$aged" ] && sleep 11
 	dmsetup message "$DM" 0 reclaim >/dev/null 2>&1

@@ -40,14 +40,17 @@ struct rtier_reclaim {
 	int			dev_idx;
 
 	/*
-	 * Consecutive reclaim-attempt errors (a demotion that failed while
-	 * its zone stays allocated: bitmap read/alloc errors, copy/validate
-	 * errors, -ENOSPC). rtier_reclaim_work() retries those at delay 0
-	 * up to RTIER_RECLAIM_ERR_STREAK_MAX times (a transient glitch
-	 * clears within a retry or two) and then backs off to the heartbeat
-	 * until a pass succeeds - an unbounded delay-0 retry of a persistent
-	 * error spins the kworker with a fresh mblock I/O per pass. Reset on
-	 * success (and on the slice -EINTR, which is progress).
+	 * Consecutive reclaim-attempt failures: a demotion that failed
+	 * while its zone stays allocated (bitmap read/alloc errors,
+	 * copy/validate errors, -ENOSPC) or a pass interrupted by a
+	 * waiting bio (TERMINATE -> -EINTR). rtier_reclaim_work() retries
+	 * those at delay 0 a bounded number of times for real errors, or
+	 * after a short delay for -EINTR (the copy loop has no progress
+	 * pointer here, so -EINTR made no progress), and then backs off
+	 * to the heartbeat until a pass succeeds - an unbounded delay-0
+	 * retry of a persistent error spins the kworker. Reset on
+	 * success; -EINTR counts toward the same bound so a waiter that
+	 * keeps losing the map_lock race cannot keep the worker spinning.
 	 */
 	unsigned int		err_streak;
 
@@ -89,6 +92,17 @@ enum {
  * the worker backs off to the heartbeat until a pass succeeds.
  */
 #define RTIER_RECLAIM_ERR_STREAK_MAX	4
+
+/*
+ * A reclaim pass interrupted by a waiter's TERMINATE (-EINTR) has made
+ * no progress: unlike a promote copy it passes progress == NULL. The
+ * worker must not requeue at delay 0 and immediately pick the same zone
+ * again before the waiter clears TERMINATE and takes the map lock;
+ * short delay lets the waiter finish the handoff. Repeated -EINTR
+ * counts toward RTIER_RECLAIM_ERR_STREAK_MAX and then falls back to the
+ * heartbeat.
+ */
+#define RTIER_RECLAIM_EINTR_DELAY	(HZ / 20)
 
 /*
  * Tiering: cache (SSD) free percentage above which reclaim stops even
@@ -1324,6 +1338,16 @@ static void rtier_reclaim_work(struct work_struct *work)
 	if (rtier_dev_is_dying(zmd))
 		return;
 
+	/*
+	 * All requeues from inside the worker use queue_delayed_work(),
+	 * never mod_delayed_work(): rtier_schedule_reclaim() (bio/alloc
+	 * path) or rtier_reclaim_force_one() can arm this same work with
+	 * delay 0 while it is running, and mod_delayed_work(heartbeat)
+	 * would overwrite that urgent request. queue_delayed_work leaves
+	 * an already pending instance untouched; the external urgent
+	 * caller itself still uses mod_delayed_work(0) to override a
+	 * pending heartbeat.
+	 */
 	if (!rtier_should_reclaim(zrc)) {
 		/*
 		 * Do not reschedule while suspended: the suspend flag
@@ -1331,8 +1355,8 @@ static void rtier_reclaim_work(struct work_struct *work)
 		 * in the middle of a suspend.
 		 */
 		if (!test_bit(RTIER_RECLAIM_SUSPEND, &zrc->flags))
-			mod_delayed_work(zrc->wq, &zrc->work,
-					 rtier_reclaim_heartbeat(zmd) * HZ);
+			queue_delayed_work(zrc->wq, &zrc->work,
+					   rtier_reclaim_heartbeat(zmd) * HZ);
 		return;
 	}
 
@@ -1369,6 +1393,15 @@ static void rtier_reclaim_work(struct work_struct *work)
 	}
 
 	/*
+	 * A successful pass clears the failure streak even when the gate
+	 * closes or a suspend arrives before the tail: those conditions
+	 * make rtier_should_reclaim() false and hit the early return
+	 * below. -EBUSY is not success and must not clear the streak.
+	 */
+	if (ret == 0)
+		zrc->err_streak = 0;
+
+	/*
 	 * Requeue decision. -EBUSY (no candidate zone at all: nothing
 	 * mapped or nothing lockable) and "reclaim no longer needed"
 	 * (the tiering gate closing after a successful migration) both
@@ -1390,29 +1423,29 @@ static void rtier_reclaim_work(struct work_struct *work)
 	 * heartbeat until a pass succeeds. The bound matters: a persistent
 	 * error on a device that is not dying (a bad metadata read, a full
 	 * layout) would otherwise delay-0 hot-spin the reclaim kworker with
-	 * a fresh mblock I/O per pass. A success or a slice -EINTR (which
-	 * is progress) resets the streak.
+	 * a fresh mblock I/O per pass. A pass interrupted by a waiter's
+	 * TERMINATE (-EINTR) made no progress (reclaim passes progress ==
+	 * NULL), so it gets a short delay instead of delay 0 and also
+	 * counts toward the same bound; a success resets the streak.
 	 */
 	if (ret == -EBUSY || !rtier_should_reclaim(zrc)) {
 		if (!test_bit(RTIER_RECLAIM_SUSPEND, &zrc->flags))
-			mod_delayed_work(zrc->wq, &zrc->work,
-					 rtier_reclaim_heartbeat(zmd) * HZ);
+			queue_delayed_work(zrc->wq, &zrc->work,
+					   rtier_reclaim_heartbeat(zmd) * HZ);
 		return;
 	}
 
-	if (ret != 0 && ret != -EINTR) {
-		if (++zrc->err_streak >= RTIER_RECLAIM_ERR_STREAK_MAX) {
-			if (!test_bit(RTIER_RECLAIM_SUSPEND, &zrc->flags))
-				mod_delayed_work(zrc->wq, &zrc->work,
-						 rtier_reclaim_heartbeat(zmd) * HZ);
-			return;
-		}
-	} else {
-		zrc->err_streak = 0;
+	if (ret != 0 &&
+	    ++zrc->err_streak >= RTIER_RECLAIM_ERR_STREAK_MAX) {
+		if (!test_bit(RTIER_RECLAIM_SUSPEND, &zrc->flags))
+			queue_delayed_work(zrc->wq, &zrc->work,
+					   rtier_reclaim_heartbeat(zmd) * HZ);
+		return;
 	}
 
 	if (!test_bit(RTIER_RECLAIM_SUSPEND, &zrc->flags))
-		mod_delayed_work(zrc->wq, &zrc->work, 0);
+		queue_delayed_work(zrc->wq, &zrc->work,
+				   ret == -EINTR ? RTIER_RECLAIM_EINTR_DELAY : 0);
 }
 
 /*

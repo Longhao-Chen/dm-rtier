@@ -32,6 +32,11 @@ The promote/reclaim
 is a negative errno, rendered as
 .B \-EIO
 and similar names where known.
+For promote
+.B ENQUEUE_FAIL
+decision records the status is fixed at 0 and the reject class is in the
+.I reason
+field (CACHE/RECLAIM/QUEUED/FULL/OTHER), not an errno.
 .PP
 Collection uses an exclusive per-instance session.  The debugfs control file
 .I trace

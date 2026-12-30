@@ -83,6 +83,10 @@ assert_eq "both targets start at the default hwm" "20" \
 	"$(param_field "$DMA" reclaim_cache_free_hwm)"
 assert_eq "both targets start at the default hwm" "20" \
 	"$(param_field "$DMB" reclaim_cache_free_hwm)"
+assert_eq "default heat period" "400" \
+	"$(param_field "$DMA" tier_heat_age_period)"
+assert_eq "default heat min" "16" \
+	"$(param_field "$DMA" tier_promote_heat_min)"
 
 set_target_param "$DMA" reclaim_cache_free_hwm 70
 assert_eq "the message reaches only target A" "70" \
@@ -120,12 +124,18 @@ assert_eq "the swap-margin message reaches only target A" "100" \
 	"$(param_field "$DMA" swap_heat_margin)"
 assert_eq "target B keeps its own swap margin" "0" \
 	"$(param_field "$DMB" swap_heat_margin)"
-set_target_param "$DMA" swap_heat_margin 999
-assert_eq "the swap margin clamps to 255" "255" \
+set_target_param "$DMA" swap_heat_margin 70000
+assert_eq "the swap margin clamps to 65535" "65535" \
 	"$(param_field "$DMA" swap_heat_margin)"
 set_target_param "$DMA" swap_heat_margin 0
 assert_eq "the swap margin resets to the default veto" "0" \
 	"$(param_field "$DMA" swap_heat_margin)"
+set_target_param "$DMA" tier_promote_heat_min 65535
+assert_eq "heat-min accepts the max pre-age threshold" "65535" \
+	"$(param_field "$DMA" tier_promote_heat_min)"
+set_target_param "$DMA" tier_promote_heat_min 65536
+assert_eq "heat-min accepts the disable boundary without clamping" "65536" \
+	"$(param_field "$DMA" tier_promote_heat_min)"
 
 cleanup_tracked
 

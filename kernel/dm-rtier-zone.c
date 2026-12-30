@@ -1150,11 +1150,13 @@ static unsigned int rtier_bio_alloc_dev(struct rtier_metadata *zmd,
  *   does a submit-then-wait blkdev_report_zones) is excluded by
  *   falling back to the slow path; P6 (the empty sequential zone
  *   guard) applies here exactly like on the slow preflight path;
- * - the observation point (rtier_promote_bio_hit) runs on the READ
- *   branch only: WRITE_ONCE counters plus the ghost table under
- *   promote->lock. The promote worker re-verifies the mapping under
- *   map_lock before acting on a request, so a stale observation is
- *   benign.
+ * - there is no access-pattern observation here: the observation is
+ *   done exactly once by the caller after the mapping is final (the
+ *   inline fast path after its operation, the worker right after this
+ *   lookup), so a deferred bio is not counted on the inline attempt
+ *   and again on the replay. The promote worker re-verifies the
+ *   mapping under map_lock before acting on a request, so a stale
+ *   observation is benign.
  *
  * No LRU rotation here: the put side rotates for lockless reads
  * (its condition holds for any mapped read hit).
@@ -1203,8 +1205,6 @@ again:
 		rtier_deactivate_zone(dzone);
 		goto again;
 	}
-
-	rtier_promote_bio_hit(zmd, dzone, chunk, REQ_OP_READ, false, NULL);
 
 	return dzone;
 }
@@ -1361,27 +1361,32 @@ again:
 	rtier_activate_zone(dzone);
 	rtier_lru_zone(zmd, dzone);
 	/*
-	 * Tiering: heat / ghost observation and shadow observation.
-	 * The mapping is final here (map_lock held). The cache/SMR
-	 * split happens inside rtier_promote_bio_hit(): a cache zone
-	 * feeds the unconditional shadow hit-rate observation (and
-	 * heats on cache hits too - the heat map is a global
-	 * access scale), an SMR-resident zone heats and
-	 * submits the ghost. See rtier_promote_bio_hit().
+	 * Tiering: shadow write invalidation. The mapping is final here
+	 * (map_lock held) and the caller holds the mblk_sem read lock,
+	 * so the shadow table/bitmap update and the cache bitmap update
+	 * that follows land in the same flush batch (P1).
 	 *
-	 * With preflight (inline fast path) the shadow write
-	 * invalidation inside pins the shadow bitmap (P2); a cold
-	 * shadow bitmap returns -EAGAIN with no shadow state touched -
-	 * hand the bio to the worker. The activation taken above is
-	 * given back here (P2's unwind order);
+	 * Only writes can invalidate a shadow: reads keep it (the whole
+	 * point of the shadow), discards mirror their deleted blocks
+	 * separately in rtier_handle_discard(). The heat / hit-rate /
+	 * ghost observation is NOT done here: it runs exactly once after
+	 * the mapping is final (see rtier_promote_bio_observe()), so a
+	 * bio deferred after this call is not counted twice.
+	 *
+	 * With preflight (inline fast path) the invalidation pins the
+	 * shadow bitmap (P2); a cold shadow bitmap returns -EAGAIN with
+	 * no shadow state touched - hand the bio to the worker. The
+	 * activation taken above is given back here (P2's unwind order);
 	 * the caller must NOT call rtier_put_chunk_mapping() on this
 	 * error (the mapping was never completed for it).
 	 */
-	ret = rtier_promote_bio_hit(zmd, dzone, chunk, op, preflight,
-				    pins);
-	if (ret == -EAGAIN) {
-		rtier_deactivate_zone(dzone);
-		dzone = ERR_PTR(-EAGAIN);
+	if (op == REQ_OP_WRITE) {
+		ret = rtier_promote_shadow_write_invalidate(zmd, dzone, chunk,
+							    preflight, pins);
+		if (ret == -EAGAIN) {
+			rtier_deactivate_zone(dzone);
+			dzone = ERR_PTR(-EAGAIN);
+		}
 	}
 out:
 	rtier_unlock_map(zmd);

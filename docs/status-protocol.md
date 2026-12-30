@@ -290,7 +290,7 @@ token，**非零才发射**。注意：解析器 reclaim
    [queued <N> resident <N> gave-up <N> promote-err <N> ghost-drops <N>
     drained <N> gated-scan <N> suspended <yes|no>
     batch-enq-fail <N> ghost-hit-promoting <N> ghost-hit-cooldown <N>]
-   [heat-hist <c0> ... <c31> heat-top <chunk>:<heat> ...]
+   [heat-hist <c0> ... <c63> heat-top <chunk>:<heat> ...]
 ```
 
 | token | 类型 | 含义 | 口径 |
@@ -301,7 +301,7 @@ token，**非零才发射**。注意：解析器 reclaim
 | `submits` | u64 | 提交请求数 | per-target 累计 |
 | `retries` | u64 | 续传重试数 | per-target 累计 |
 | `aborts` | u64 | 放弃数 | per-target 累计 |
-| `cooldowns` | u64 | 冷却限频次数 | per-target 累计 |
+| `cooldowns` | u64 | 冷却/耗尽限频次数 | per-target 累计；ghost 各 give-up（含 gate reject）置 cooldown 时 +1，candidate -EINTR 耗尽丢弃也计入；读路径冷却跳过另计 `ghost-hit-cooldown` |
 | `gated` | u64 | work 入口复评拒绝数 | per-target 累计 |
 | `alloc_fail` | u64 | 分配失败数 | per-target 累计 |
 | `heat-sum` | u64 | 热度和快照（**老化折半前**，本轮访问净热度） | **上一轮老化 pass 快照**，不扫 `heat[]` |
@@ -320,7 +320,7 @@ token，**非零才发射**。注意：解析器 reclaim
 | `batch-enq-fail` | u64 | batch 提升入队失败 | 直接类比 swap 的 `swap-enq-fail` |
 | `ghost-hit-promoting` | u64 | ghost 读命中「promoting 中」条目 | ghost 提交路径跳过计数 |
 | `ghost-hit-cooldown` | u64 | ghost 读命中「冷却中」条目 | ghost 提交路径跳过计数 |
-| `heat-hist` | 32×u32 | 热度直方图（桶宽 8，0..255） | 上一轮老化 pass 快照（**折半前**），各桶 chunk 计数 |
+| `heat-hist` | 64×u32 | 热度直方图（64 个幂律桶，m=0.3，0..65535） | 上一轮老化 pass 快照（**折半前**），各桶 chunk 计数 |
 | `heat-top` | (u32:u32)* | 最热 top-K（chunk:heat） | 上一轮老化 pass 快照（**折半前**），门槛 heat>0，仅非空槽 |
 
 来源：`rtier_promote_status()`（`dm-rtier-promote.c`），`DMEMIT`
@@ -352,11 +352,18 @@ token，**非零才发射**。注意：解析器 reclaim
   debugfs，见 usage）。`heat-top` 门槛 `heat>0`（观测全局冷热分布，非仅提升候选
   `>= heat_min`），最小元替换、仅非空槽。
 - **快照取「老化折半前」的值**：scan 循环先对每个 chunk 统计 `sum/hist/top`、再执行
-  老化折半（`rtier_heat_age`）写回，因此 `heat-hist` 上桶（128..255）不因折半恒空、
-  `heat-top` 报告饱和值（255 而非折半后的 127）、`heat-sum` 是访问热度而非稳态热度
+  老化折半（`rtier_heat_age`）写回，因此 `heat-top` 报告折半前的实际热度（最高
+  65535，而非折半后的 32767）、`heat-sum` 是访问热度而非稳态热度；
+  `heat-hist` 用 64 个幂律桶覆盖 0..65535：
+  `n_k = (1 + (65536^0.3 - 1) * k / 63)^(1/0.3)`，k=0..63；桶 0 = 热度 0，
+  桶 k = `[ceil(n_(k-1)), ceil(n_k)-1]`。`dmradm --status` 的人类输出按
+  8 行 × 8 列展示（行标为热度范围）。
   （与 `--heat` 读活数组对照时注意：快照后数组随即折半，活数组约等于 `heat-sum/2`
-  加上随后 bump）。**提升候选判定（`>= heat_min`）仍用折半后的值**——本改动只影响
-  观测口径，不影响迁移行为。
+  加上随后 bump）。**提升候选判定（`>= heat_min`）改用折半前的值**（有效阈值
+  `0..65535`，`>=65536` 即关闭 batch 提升），但候选队列排序/swap 仍使用折半后
+  热度，保证 swap 两侧的热度口径一致。
+- **兼容性**：`heat-hist` 从 32 个值扩为 64 个值（观测扩展内部的 token 宽度变化，
+  其余段位置不变）；旧版 `dmradm` 需与本模块同步升级后再读取 `--status`。
 
 ### 3.7 shadow-obs
 
@@ -379,6 +386,9 @@ token，**非零才发射**。注意：解析器 reclaim
 读命中率 = `reads / (reads + smr-reads)`、写命中率 =
 `writes / (writes + smr-writes)`（分母含 SMR 未命中侧；discard 不计入读/写命中率，
 `smr-reads/smr-writes` 只落 bio 路径的 READ/WRITE）。
+**每个完成映射的 bio 恰好观测一次**：inline fast path 预检 defer 后由 worker
+重放时，观测只在最终处理该 bio 的一侧计入（`rtier_promote_bio_observe()`），
+mapping 路径不观测；因此 reads/writes/smr-* 与 `bio-path` 的请求数可直接互校。
 **工具派生显示**：默认分组以百分比展示命中率和影子失效率；分母为 0 或必要计数
 缺失时显示 `-`。旧文本在 `loss rate` 后追加 `read hit <R>, write hit <R>`（`%.4f`
 比率），JSON 追加 `read_hit_rate`/`write_hit_rate`（`%.6f`）；这两种兼容格式在
@@ -542,7 +552,7 @@ per-target 参数快照段，`migrate` 之后、`qos` 之前，
 | `tier_shadow` | SMR 影子 zone 开关 |
 | `tier_shadow_pressure` | 影子压力回收门（% 下限） |
 | `tier_promote_free_hwm` | 提升门：cache 空闲百分比下限 |
-| `tier_promote_heat_min` | 热候选最小热度 |
+| `tier_promote_heat_min` | 热候选最小热度（判定用**折半前**的热度，有效 0..65535；无钳制，≥65536 等价于禁用 batch 提升；候选队列/swap 仍用折半后热度） |
 | `migrate_batch` | 每轮扫描入队上限 |
 | `tier_heat_age_period` | 老化/扫描周期（秒，钳制 1..86400） |
 | `reclaim_cache_free_hwm` | 回收门：cache 空闲百分比下限 |
@@ -554,7 +564,7 @@ per-target 参数快照段，`migrate` 之后、`qos` 之前，
 | `lru_throttle_hz` | LRU 旋转节流（Hz） |
 | `flush_period` | 元数据周期 flush 周期（秒，钳制 1..3600） |
 | `copy_throttle` | copy 引擎绝对带宽上限（%，钳制 1..100；reclaim 每 pass、promote 每请求读，运行期可调） |
-| `swap_heat_margin` | swap 最小热差阈值（0..255，0 = 只要求 `hot > victim`；255 ≈ 关闭 swap） |
+| `swap_heat_margin` | swap 最小热差阈值（0..65535，0 = 只要求 `hot > victim`；65535 ≈ 关闭 swap） |
 
 - **`PARAMETERS` 显示 25 项**：19 个 per-target 参数 + 6 个全局 debug 钩子
   （`tier_debug_copy_slice` / `tier_debug_bdev_dying` /

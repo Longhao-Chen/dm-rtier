@@ -309,6 +309,8 @@ set_target_param "$DM" tier_enable 1 || fail "enable migration"
 set_target_param "$DM" tier_promote_ghost 1 || fail "enable ghost promotion"
 set_target_param "$DM" tier_promote_heat 0 || fail "disable heat promotion"
 set_target_param "$DM" tier_shadow 0 || fail "disable migration shadow"
+set_module_param "$GHOST_COOLDOWN_P" 1 || fail "pin ghost cooldown"
+set_module_param "$SLICE_P" 0 || fail "clear debug copy slice"
 mcache_spec=$(lsblk -dn -o MAJ:MIN "$CACHE" | tr -d ' ')
 INSTM=""
 for d in /sys/kernel/debug/dm-rtier/instances/*; do
@@ -319,7 +321,7 @@ done
 OUTM=$(mktemp -d "$SCRATCH_DIR/t45-migrate-out.XXXXXX")
 MTRACE="/sys/kernel/debug/dm-rtier/instances/$INSTM/trace"
 ( "$TOOLS_DIR/src/dmrt-trace" collect --instance-id "$INSTM" \
-	--out "$OUTM" --mode sample:1 --duration 15 --rings 512 \
+	--out "$OUTM" --mode sample:1 --duration 25 --rings 512 \
 	> "$OUTM/collect.log" 2>&1; echo $? > "$OUTM/rc" ) &
 CPIDM=$!
 # Wait for the collector session to reach active before generating the
@@ -332,9 +334,21 @@ done
 grep -q 'state active' "$MTRACE" 2>/dev/null || \
 	fail "migration collector did not activate"
 demote_chunk 2 || fail "demote a chunk"
-# The reclaim gate was pinned to 0 for the demotion; reopen it before the
-# ghost read or the promotion worker refuses every submit.
+# The reclaim gate is still closed (hwm 0): one read makes the worker
+# refuse the ghost promotion; the request must still end with GIVE_UP.
+read_chunk4k "$DM" 2
+wait_promo "$DM" gated 1 || fail "wait for gate reject"
+sleep 2
+# A second demoted chunk exercises the -EINTR retry exhaustion path under
+# the debug copy slice (one block per round): the fourth -EINTR must
+# terminate with GIVE_UP reason=EINTR.
+demote_chunk 3 || fail "demote a second chunk"
+set_module_param "$SLICE_P" 1 || fail "pin copy slice"
 set_target_param "$DM" reclaim_cache_free_hwm 60 || fail "reopen promotion gate"
+read_chunk4k "$DM" 3
+wait_promo "$DM" cooldowns 2 || fail "wait for EINTR exhaustion give-up"
+set_module_param "$SLICE_P" 0 || fail "clear copy slice"
+sleep 2
 read_chunk4k "$DM" 2
 wait_promo "$DM" moved 1 || fail "wait for ghost promotion"
 wait "$CPIDM"
@@ -356,13 +370,20 @@ assert_true "promote start action is present" \
 	grep -q ',promote,.*action=START,' "$OUTM/decoded.csv"
 assert_true "promote map-published action is present" \
 	grep -q ',promote,.*action=MAP_PUBLISHED,' "$OUTM/decoded.csv"
+assert_true "promote gate-reject action is present" \
+	grep -q ',promote,.*action=GATE_REJECT,' "$OUTM/decoded.csv"
+assert_true "promote EINTR exhaustion emits GIVE_UP" \
+	grep -q ',promote,.*action=GIVE_UP,.*reason=EINTR,' "$OUTM/decoded.csv"
+gate_req=$(sed -n 's/.*promote,req=\([0-9]*\),.*action=GATE_REJECT,.*/\1/p' "$OUTM/decoded.csv" | head -1)
+assert_true "gate reject carries a request id" [ -n "$gate_req" ]
+assert_true "gate reject request ends with GIVE_UP" \
+	grep -q ",promote,req=$gate_req,.*action=GIVE_UP," "$OUTM/decoded.csv"
 assert_false "migration records carry only non-zero request ids" \
 	grep -Eq ',reclaim,req=0,|,promote,req=0,' "$OUTM/decoded.csv"
 # The migration target also reclaims an empty zone before the demotion, so
 # compare the candidate/start/copy-done/retire records of the demotion
 # request (identified by its START), not the first candidate in the file.
 demote_start_req=$(sed -n 's/.*reclaim,req=\([0-9]*\),.*action=START,.*/\1/p' "$OUTM/decoded.csv" | tail -1)
-promote_start_req=$(sed -n 's/.*promote,req=\([0-9]*\),.*action=START,.*/\1/p' "$OUTM/decoded.csv" | head -1)
 promote_map_req=$(sed -n 's/.*promote,req=\([0-9]*\),.*action=MAP_PUBLISHED,.*/\1/p' "$OUTM/decoded.csv" | head -1)
 assert_true "reclaim demote candidate shares the start request id" \
 	grep -q ",reclaim,req=$demote_start_req,.*action=CANDIDATE," "$OUTM/decoded.csv"
@@ -370,8 +391,8 @@ assert_true "reclaim demote copy-done shares the start request id" \
 	grep -q ",reclaim,req=$demote_start_req,.*action=COPY_DONE," "$OUTM/decoded.csv"
 assert_true "reclaim demote retire shares the start request id" \
 	grep -q ",reclaim,req=$demote_start_req,.*action=RETIRE," "$OUTM/decoded.csv"
-assert_eq "promote start/map-published share the same request id" \
-	"$promote_start_req" "$promote_map_req"
+assert_true "promote map-published request has a START with its id" \
+	grep -q ",promote,req=$promote_map_req,.*action=START," "$OUTM/decoded.csv"
 # Every reclaim candidate in a complete trace must have a terminal result
 # (START/RETIRE/ERROR/etc.) with the same request id; a CANDIDATE-only
 # request otherwise looks permanently in flight.
@@ -384,6 +405,17 @@ while read -r req; do
 	fi
 done < <(sed -n 's/.*reclaim,req=\([0-9]*\),.*action=CANDIDATE,.*/\1/p' "$OUTM/decoded.csv")
 assert_eq "every reclaim candidate has a terminal result" 0 "$reclaim_candidate_only"
+# Every promote START in this uninterrupted active-session run must have a
+# terminal result (MAP_PUBLISHED or GIVE_UP) with the same request id.
+promote_start_only=0
+while read -r req; do
+	[ -n "$req" ] || continue
+	if ! grep -Eq ",promote,req=$req,.*action=(MAP_PUBLISHED|GIVE_UP)," "$OUTM/decoded.csv"; then
+		promote_start_only=1
+		break
+	fi
+done < <(sed -n 's/.*promote,req=\([0-9]*\),.*action=START,.*/\1/p' "$OUTM/decoded.csv")
+assert_eq "every promote start has a terminal result" 0 "$promote_start_only"
 assert_true "migration records carry format hash meta" \
 	grep -q '"format_hash": "0x' "$OUTM/meta.json"
 dm_remove_safe "$DM"
@@ -459,6 +491,29 @@ exec 9>&-
 exec 8<&-
 assert_true "removed target no longer exists" \
 	test ! -e "/dev/mapper/$DM"
+
+# ENQUEUE_FAIL is an enqueue decision event, not an errno-carrying copy
+# outcome: schema status is fixed at 0 and the reject class is in reason.
+if have_cmd python3; then
+	ENQ="$SCRATCH_DIR/t45-enqueue-fail.bin"
+	python3 - "$ENQ" <<'PYEOF'
+import struct, sys
+path = sys.argv[1]
+fh = struct.pack("<IHHIIQQQQQII", 0x54524d44, 1, 64, 0,
+		 0x01020304, 1, 2, 3, 100, 200, 256, 0)
+rh = struct.pack("<HHIQIIQQ", 2, 82, 0, 150, 0, 0, 1, 1)
+body = struct.pack("<QIIIQIiHBBBb", 7, 9, 0xffffffff, 0xffffffff,
+		   0, 0, 0, 0, 11, 2, 14, 0)
+open(path, "wb").write(fh + rh + body)
+PYEOF
+	enq_out=$("$TOOLS_DIR/src/dmrt-trace" decode "$ENQ" 2>/dev/null)
+	enq_rc=$?
+	assert_eq "synthetic ENQUEUE_FAIL decode exits zero" 0 "$enq_rc"
+	assert_contains "ENQUEUE_FAIL carries reason and status=0" \
+		"$enq_out" "action=ENQUEUE_FAIL,origin=SWAP,reason=OTHER,status=OK"
+else
+	skip "ENQUEUE_FAIL decode fixture" "python3 unavailable"
+fi
 
 assert_no_kernel_oops "no kernel oops"
 print_summary "tracepoint P0"

@@ -8,6 +8,9 @@
 # ssd-read-sectors; promotion writes the SSD and must bump
 # ssd-write-sectors; an SMR-resident read bumps smr-reads but not the
 # cache hit counter; a cache-resident read bumps the cache hit counter.
+# An SMR-resident unaligned write is shape-deferred inline and replayed
+# by the worker: the observation must count that bio exactly once
+# (smr-writes +1, defer-write +1), not once on each attempt.
 
 set -u
 source "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
@@ -33,6 +36,15 @@ read4k() {
 
 	dd if="/dev/mapper/$dm" of=/dev/null bs=4K count=1 \
 		skip=$((chunk * 16384)) status=none 2>/dev/null
+}
+
+# Write one 4K block at the start of a data chunk. conv=fsync makes the
+# writeback complete before the caller reads the status counters.
+write4k() {
+	local dm="$1" chunk="$2"
+
+	dd if=/dev/zero of="/dev/mapper/$dm" bs=4K count=1 \
+		seek=$((chunk * 16384)) conv=fsync status=none 2>/dev/null
 }
 
 # Wait until a migrate counter reaches (or passes) the goal. Re-reads the
@@ -81,7 +93,20 @@ assert_true "ssd-read-sectors is non-zero after demotion" \
 set_target_param "$DM" reclaim_cache_free_hwm 60
 
 # ---------------------------------------------------------------------------
-# 2. SMR-resident read bumps the miss side, not the cache hit side.
+# 2. An SMR-resident unaligned write is shape-deferred inline and replayed
+#    by the worker; the observation must count the bio exactly once.
+#    Pre-fix the mapping path observed on both attempts (smr-writes +2).
+# ---------------------------------------------------------------------------
+defer_before=$(biopath_field "$DM" defer-write)
+smr_w_before=$(shadow_obs_field "$DM" smr-writes)
+write4k "$DM" "$CHUNK"
+assert_eq "SMR-resident unaligned write defers inline (shape check)" "1" \
+	"$(( $(biopath_field "$DM" defer-write) - defer_before ))"
+assert_eq "the deferred SMR write is observed exactly once" "1" \
+	"$(( $(shadow_obs_field "$DM" smr-writes) - smr_w_before ))"
+
+# ---------------------------------------------------------------------------
+# 3. SMR-resident read bumps the miss side, not the cache hit side.
 # ---------------------------------------------------------------------------
 reads_before=$(shadow_obs_field "$DM" reads)
 smr_before=$(shadow_obs_field "$DM" smr-reads)
@@ -92,7 +117,7 @@ assert_eq "SMR read does not bump cache reads" "$reads_before" \
 	"$(shadow_obs_field "$DM" reads)"
 
 # ---------------------------------------------------------------------------
-# 3. Promotion writes the SSD -> ssd-write-sectors bumps.
+# 4. Promotion writes the SSD -> ssd-write-sectors bumps.
 # ---------------------------------------------------------------------------
 assert_true "the SMR read promotes the chunk back to the SSD" \
 	wait_migrate "$DM" promoted 1
@@ -100,7 +125,7 @@ assert_true "ssd-write-sectors is non-zero after promotion" \
 	[ "$(migrate_field "$DM" ssd-write-sectors)" -gt 0 ] 2>/dev/null
 
 # ---------------------------------------------------------------------------
-# 4. Cache-resident read bumps the hit side.
+# 5. Cache-resident read bumps the hit side.
 # ---------------------------------------------------------------------------
 reads_before=$(shadow_obs_field "$DM" reads)
 read4k "$DM" "$CHUNK"

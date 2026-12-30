@@ -421,7 +421,7 @@ int dmr_status_parse_promote(char **save, char **tok,
 		*tok = t;
 		return 0;
 	}
-	for (h = 0; h < 32; h++) {
+	for (h = 0; h < DMR_HEAT_HIST_BUCKETS; h++) {
 		t = strtok_r(NULL, " ", save);
 		if (!t)
 			return 1;
@@ -959,6 +959,30 @@ int dmr_status_parse_geometry(char **save, char **tok,
 	*tok = strtok_r(NULL, " ", save);
 
 	return 0;
+}
+
+/*
+ * Display row range of the power-law heat histogram. The row split
+ * points mirror the 64 lower bounds in shared/dm-rtier-tier-heat.h
+ * (8 rows x 8 buckets); keep them in sync when the bucket formula
+ * changes. Pure formatting helper so tests/unit can pin every row.
+ */
+void dmr_heat_hist_row_range(unsigned int row, unsigned int *lo,
+			     unsigned int *hi)
+{
+	static const unsigned int row_lo[DMR_HEAT_HIST_ROWS] = {
+		0, 101, 788, 2789, 6960, 14252, 25700, 42406
+	};
+	static const unsigned int row_hi[DMR_HEAT_HIST_ROWS] = {
+		100, 787, 2788, 6959, 14251, 25699, 42405, 65535
+	};
+
+	if (row >= DMR_HEAT_HIST_ROWS) {
+		*lo = *hi = 0;
+		return;
+	}
+	*lo = row_lo[row];
+	*hi = row_hi[row];
 }
 
 /*
